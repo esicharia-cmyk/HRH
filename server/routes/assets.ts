@@ -5,6 +5,7 @@ import { Router } from 'express';
 import { z } from 'zod';
 import { type AuthenticatedRequest, requireAuth, requirePermission } from '../auth.ts';
 import { db, nowIsoIst, type SqlVal, todayDateIst, toSqlVal, UPLOADS_ROOT, writeAuditLog } from '../db.ts';
+import { indexBy, supaSelectAll, supaWriteAuditLog } from '../supaStore.ts';
 import { getSupabaseAdmin } from '../supabaseAdmin.ts';
 
 export const assetsRouter = Router();
@@ -21,11 +22,69 @@ const ALLOWED_BUCKETS = new Set([
   'verification-documents',
 ]);
 
-assetsRouter.get('/', requirePermission('assets', 'view'), (req, res) => {
+async function supaEnrichAssets(
+  supa: NonNullable<ReturnType<typeof getSupabaseAdmin>>
+): Promise<Array<Record<string, unknown>>> {
+  const [assets, cats, subs, types, depts, locs, vendors, emps, conds, stats] = await Promise.all([
+    supaSelectAll<Record<string, unknown>>(supa, 'assets', 'created_at', false),
+    supaSelectAll<Record<string, unknown>>(supa, 'asset_categories'),
+    supaSelectAll<Record<string, unknown>>(supa, 'asset_subcategories'),
+    supaSelectAll<Record<string, unknown>>(supa, 'asset_types'),
+    supaSelectAll<Record<string, unknown>>(supa, 'departments'),
+    supaSelectAll<Record<string, unknown>>(supa, 'locations'),
+    supaSelectAll<Record<string, unknown>>(supa, 'vendors'),
+    supaSelectAll<Record<string, unknown>>(supa, 'employees'),
+    supaSelectAll<Record<string, unknown>>(supa, 'asset_conditions'),
+    supaSelectAll<Record<string, unknown>>(supa, 'asset_statuses'),
+  ]);
+  const catM = indexBy(cats);
+  const subM = indexBy(subs);
+  const typeM = indexBy(types);
+  const deptM = indexBy(depts);
+  const locM = indexBy(locs);
+  const vndM = indexBy(vendors);
+  const empM = indexBy(emps);
+  const condM = indexBy(conds);
+  const statM = indexBy(stats);
+
+  return assets.map((a) => ({
+    ...a,
+    category_name: catM.get(String(a.category_id))?.name ?? null,
+    subcategory_name: a.subcategory_id ? subM.get(String(a.subcategory_id))?.name ?? null : null,
+    asset_type_name: typeM.get(String(a.asset_type_id))?.name ?? null,
+    department_name: deptM.get(String(a.current_department_id))?.name ?? null,
+    location_name: a.current_location_id ? locM.get(String(a.current_location_id))?.name ?? null : null,
+    vendor_name: a.vendor_id ? vndM.get(String(a.vendor_id))?.name ?? null : null,
+    assigned_employee_name: a.assigned_employee_id ? empM.get(String(a.assigned_employee_id))?.name ?? null : null,
+    condition_name: condM.get(String(a.condition_id))?.name ?? null,
+    status_name: statM.get(String(a.status_id))?.name ?? null,
+  }));
+}
+
+assetsRouter.get('/', requirePermission('assets', 'view'), async (req, res) => {
   const { search = '', department_id = '', category_id = '', asset_type_id = '', status_id = '' } = req.query as Record<
     string,
     string
   >;
+
+  const supa = getSupabaseAdmin();
+  if (supa) {
+    let rows = await supaEnrichAssets(supa);
+    if (search.trim()) {
+      const q = search.trim().toLowerCase();
+      rows = rows.filter((a) =>
+        [a.asset_code, a.asset_name, a.asset_uid, a.serial_number, a.manufacturer]
+          .filter(Boolean)
+          .some((val) => String(val).toLowerCase().includes(q))
+      );
+    }
+    if (department_id) rows = rows.filter((a) => String((a as Record<string, unknown>).current_department_id) === department_id);
+    if (category_id) rows = rows.filter((a) => String((a as Record<string, unknown>).category_id) === category_id);
+    if (asset_type_id) rows = rows.filter((a) => String((a as Record<string, unknown>).asset_type_id) === asset_type_id);
+    if (status_id) rows = rows.filter((a) => String((a as Record<string, unknown>).status_id) === status_id);
+    res.json({ assets: rows });
+    return;
+  }
 
   const where: string[] = ['1=1'];
   const params: SqlVal[] = [];
@@ -84,7 +143,7 @@ assetsRouter.get('/', requirePermission('assets', 'view'), (req, res) => {
   res.json({ assets: rows });
 });
 
-assetsRouter.get('/lookup/qr', requirePermission('assets', 'view'), (req, res) => {
+assetsRouter.get('/lookup/qr', requirePermission('assets', 'view'), async (req, res) => {
   const code = String(req.query.code || '').trim();
   if (!code) {
     res.status(400).json({ error: 'QR or Barcode value is required.' });
@@ -99,6 +158,87 @@ assetsRouter.get('/lookup/qr', requirePermission('assets', 'view'), (req, res) =
     } catch {
       lookupKey = code;
     }
+  }
+
+  const supa = getSupabaseAdmin();
+  if (supa) {
+    const enriched = await supaEnrichAssets(supa);
+    const asset = enriched.find((a) => {
+      const r = a as Record<string, unknown>;
+      return (
+        r.asset_code === lookupKey ||
+        r.asset_uid === lookupKey ||
+        r.barcode === lookupKey ||
+        r.serial_number === lookupKey ||
+        r.id === lookupKey
+      );
+    }) as Record<string, unknown> | undefined;
+
+    if (!asset) {
+      res.status(404).json({ error: 'No hospital asset matched this QR/Barcode.' });
+      return;
+    }
+
+    const assetId = String(asset.id);
+    const [{ data: outItems }, outPasses, { data: inItems }, inPasses, vendors, custodies, depts, emps, locs] =
+      await Promise.all([
+        supa.from('outward_gate_pass_items').select('*').eq('asset_id', assetId),
+        supaSelectAll<Record<string, unknown>>(supa, 'outward_gate_passes'),
+        supa.from('inward_gate_pass_items').select('*').eq('asset_id', assetId),
+        supaSelectAll<Record<string, unknown>>(supa, 'inward_gate_passes'),
+        supaSelectAll<Record<string, unknown>>(supa, 'vendors'),
+        supa.from('asset_custody').select('*').eq('asset_id', assetId).order('created_at', { ascending: false }),
+        supaSelectAll<Record<string, unknown>>(supa, 'departments'),
+        supaSelectAll<Record<string, unknown>>(supa, 'employees'),
+        supaSelectAll<Record<string, unknown>>(supa, 'locations'),
+      ]);
+
+    const outM = indexBy(outPasses);
+    const inM = indexBy(inPasses);
+    const vM = indexBy(vendors);
+    const dM = indexBy(depts);
+    const eM = indexBy(emps);
+    const lM = indexBy(locs);
+
+    const movements = [
+      ...(outItems || []).map((oi) => {
+        const p = outM.get(String(oi.outward_pass_id));
+        return {
+          movement_type: 'Outward',
+          pass_number: p?.pass_number ?? null,
+          movement_date: p?.outward_date ?? null,
+          counterparty: p?.destination_name ?? null,
+          approval_status: p?.approval_status ?? null,
+          return_status: p?.return_status ?? null,
+          qty: oi.quantity_outward,
+          quantity_returned: oi.quantity_returned,
+        };
+      }),
+      ...(inItems || []).map((ii) => {
+        const p = inM.get(String(ii.inward_pass_id));
+        const vName = p?.vendor_id ? vM.get(String(p.vendor_id))?.name : null;
+        return {
+          movement_type: 'Inward',
+          pass_number: p?.pass_number ?? null,
+          movement_date: p?.inward_date ?? null,
+          counterparty: vName || 'Internal',
+          approval_status: p?.approval_status ?? null,
+          return_status: '',
+          qty: ii.quantity_accepted,
+          quantity_returned: 0,
+        };
+      }),
+    ].sort((a, b) => String(b.movement_date || '').localeCompare(String(a.movement_date || '')));
+
+    const custody = (custodies.data || []).map((c) => ({
+      ...c,
+      department_name: dM.get(String(c.department_id))?.name ?? null,
+      employee_name: eM.get(String(c.employee_id))?.name ?? null,
+      location_name: c.location_id ? lM.get(String(c.location_id))?.name ?? null : null,
+    }));
+
+    res.json({ asset, movements, custody });
+    return;
   }
 
   const asset = db
@@ -166,7 +306,32 @@ assetsRouter.get('/lookup/qr', requirePermission('assets', 'view'), (req, res) =
   res.json({ asset, movements, custody });
 });
 
-assetsRouter.get('/software-licenses', requirePermission('assets', 'view'), (_req, res) => {
+assetsRouter.get('/software-licenses', requirePermission('assets', 'view'), async (_req, res) => {
+  const supa = getSupabaseAdmin();
+  if (supa) {
+    const [lics, assets, vendors, depts] = await Promise.all([
+      supaSelectAll<Record<string, unknown>>(supa, 'software_licenses', 'renewal_date', true),
+      supaSelectAll<Record<string, unknown>>(supa, 'assets'),
+      supaSelectAll<Record<string, unknown>>(supa, 'vendors'),
+      supaSelectAll<Record<string, unknown>>(supa, 'departments'),
+    ]);
+    const aM = indexBy(assets);
+    const vM = indexBy(vendors);
+    const dM = indexBy(depts);
+    const licenses = lics.map((sl) => {
+      const a = aM.get(String(sl.asset_id));
+      return {
+        ...sl,
+        asset_code: a?.asset_code ?? null,
+        asset_name: a?.asset_name ?? null,
+        vendor_name: sl.vendor_id ? vM.get(String(sl.vendor_id))?.name ?? null : null,
+        department_name: sl.department_id ? dM.get(String(sl.department_id))?.name ?? null : null,
+      };
+    });
+    res.json({ licenses });
+    return;
+  }
+
   const rows = db
     .prepare(
       `SELECT sl.*, a.asset_code, a.asset_name, v.name AS vendor_name, d.name AS department_name
@@ -180,7 +345,40 @@ assetsRouter.get('/software-licenses', requirePermission('assets', 'view'), (_re
   res.json({ licenses: rows });
 });
 
-assetsRouter.get('/custody/all', requirePermission('assets', 'view'), (_req, res) => {
+assetsRouter.get('/custody/all', requirePermission('assets', 'view'), async (_req, res) => {
+  const supa = getSupabaseAdmin();
+  if (supa) {
+    const [custodies, assets, depts, emps, locs] = await Promise.all([
+      supaSelectAll<Record<string, unknown>>(supa, 'asset_custody', 'created_at', false),
+      supaSelectAll<Record<string, unknown>>(supa, 'assets'),
+      supaSelectAll<Record<string, unknown>>(supa, 'departments'),
+      supaSelectAll<Record<string, unknown>>(supa, 'employees'),
+      supaSelectAll<Record<string, unknown>>(supa, 'locations'),
+    ]);
+    const aM = indexBy(assets);
+    const dM = indexBy(depts);
+    const eM = indexBy(emps);
+    const lM = indexBy(locs);
+    const custody = custodies
+      .map((c) => {
+        const a = aM.get(String(c.asset_id));
+        const e = eM.get(String(c.employee_id));
+        return {
+          ...c,
+          asset_code: a?.asset_code ?? null,
+          asset_name: a?.asset_name ?? null,
+          serial_number: a?.serial_number ?? null,
+          department_name: dM.get(String(c.department_id))?.name ?? null,
+          employee_name: e?.name ?? null,
+          emp_code: e?.employee_id ?? null,
+          location_name: c.location_id ? lM.get(String(c.location_id))?.name ?? null : null,
+        };
+      })
+      .sort((a, b) => Number(Boolean((b as Record<string, unknown>).is_current)) - Number(Boolean((a as Record<string, unknown>).is_current)));
+    res.json({ custody });
+    return;
+  }
+
   const rows = db
     .prepare(
       `SELECT c.*, a.asset_code, a.asset_name, a.serial_number,
@@ -197,7 +395,7 @@ assetsRouter.get('/custody/all', requirePermission('assets', 'view'), (_req, res
   res.json({ custody: rows });
 });
 
-assetsRouter.post('/custody', requirePermission('assets', 'edit'), (req: AuthenticatedRequest, res) => {
+assetsRouter.post('/custody', requirePermission('assets', 'edit'), async (req: AuthenticatedRequest, res) => {
   const schema = z.object({
     asset_id: z.string().min(1),
     department_id: z.string().min(1),
@@ -212,6 +410,51 @@ assetsRouter.post('/custody', requirePermission('assets', 'edit'), (req: Authent
   }
   const d = parsed.data;
   const id = crypto.randomUUID();
+
+  const supa = getSupabaseAdmin();
+  if (supa) {
+    await supa
+      .from('asset_custody')
+      .update({ is_current: false, handover_date: todayDateIst() })
+      .eq('asset_id', d.asset_id)
+      .eq('is_current', true);
+
+    const { error } = await supa.from('asset_custody').insert({
+      id,
+      asset_id: d.asset_id,
+      department_id: d.department_id,
+      employee_id: d.employee_id,
+      location_id: d.location_id || null,
+      assignment_date: todayDateIst(),
+      is_current: true,
+      remarks: d.remarks || null,
+      created_by: req.user!.id,
+    });
+    if (error) {
+      res.status(500).json({ error: error.message });
+      return;
+    }
+
+    const patch: Record<string, unknown> = {
+      current_department_id: d.department_id,
+      assigned_employee_id: d.employee_id,
+      updated_at: nowIsoIst(),
+    };
+    if (d.location_id) patch.current_location_id = d.location_id;
+    await supa.from('assets').update(patch).eq('id', d.asset_id);
+
+    await supaWriteAuditLog(supa, {
+      userId: req.user!.id,
+      username: req.user!.username,
+      action: 'CUSTODY_ASSIGNED',
+      module: 'Asset Custody',
+      recordId: id,
+      newValue: d,
+      ipAddress: req.ip,
+    });
+    res.status(201).json({ id, message: 'Asset custody assigned.' });
+    return;
+  }
 
   db.exec('BEGIN');
   try {
@@ -246,8 +489,28 @@ assetsRouter.post('/custody', requirePermission('assets', 'edit'), (req: Authent
   res.status(201).json({ id, message: 'Asset custody assigned.' });
 });
 
-assetsRouter.patch('/custody/:id/acknowledge', requirePermission('assets', 'view'), (req: AuthenticatedRequest, res) => {
+assetsRouter.patch('/custody/:id/acknowledge', requirePermission('assets', 'view'), async (req: AuthenticatedRequest, res) => {
   const { id } = req.params;
+  const supa = getSupabaseAdmin();
+  if (supa) {
+    const { data: row } = await supa.from('asset_custody').select('id').eq('id', id).maybeSingle();
+    if (!row) {
+      res.status(404).json({ error: 'Custody record not found.' });
+      return;
+    }
+    await supa.from('asset_custody').update({ acknowledged: true, acknowledged_at: nowIsoIst() }).eq('id', id);
+    await supaWriteAuditLog(supa, {
+      userId: req.user!.id,
+      username: req.user!.username,
+      action: 'CUSTODY_ACKNOWLEDGED',
+      module: 'Asset Custody',
+      recordId: id,
+      ipAddress: req.ip,
+    });
+    res.json({ message: 'Custody acknowledged.' });
+    return;
+  }
+
   const row = db.prepare('SELECT * FROM asset_custody WHERE id = ?').get(id);
   if (!row) {
     res.status(404).json({ error: 'Custody record not found.' });
@@ -265,8 +528,87 @@ assetsRouter.patch('/custody/:id/acknowledge', requirePermission('assets', 'view
   res.json({ message: 'Custody acknowledged.' });
 });
 
-assetsRouter.get('/:id', requirePermission('assets', 'view'), (req, res) => {
+assetsRouter.get('/:id', requirePermission('assets', 'view'), async (req, res) => {
   const { id } = req.params;
+  const supa = getSupabaseAdmin();
+  if (supa) {
+    const enriched = await supaEnrichAssets(supa);
+    const asset = enriched.find((a) => String((a as Record<string, unknown>).id) === id);
+    if (!asset) {
+      res.status(404).json({ error: 'Asset not found.' });
+      return;
+    }
+
+    const [docsRes, custRes, repRes, repStats, vendors, depts, emps, locs, outItemsRes, outPasses, inItemsRes, inPasses] =
+      await Promise.all([
+        supa.from('asset_documents').select('*').eq('asset_id', id).order('created_at', { ascending: false }),
+        supa.from('asset_custody').select('*').eq('asset_id', id).order('created_at', { ascending: false }),
+        supa.from('repair_requests').select('*').eq('asset_id', id).order('created_at', { ascending: false }),
+        supaSelectAll<Record<string, unknown>>(supa, 'repair_statuses'),
+        supaSelectAll<Record<string, unknown>>(supa, 'vendors'),
+        supaSelectAll<Record<string, unknown>>(supa, 'departments'),
+        supaSelectAll<Record<string, unknown>>(supa, 'employees'),
+        supaSelectAll<Record<string, unknown>>(supa, 'locations'),
+        supa.from('outward_gate_pass_items').select('*').eq('asset_id', id),
+        supaSelectAll<Record<string, unknown>>(supa, 'outward_gate_passes'),
+        supa.from('inward_gate_pass_items').select('*').eq('asset_id', id),
+        supaSelectAll<Record<string, unknown>>(supa, 'inward_gate_passes'),
+      ]);
+
+    const rsM = indexBy(repStats);
+    const vM = indexBy(vendors);
+    const dM = indexBy(depts);
+    const eM = indexBy(emps);
+    const lM = indexBy(locs);
+    const outM = indexBy(outPasses);
+    const inM = indexBy(inPasses);
+
+    const custody = (custRes.data || []).map((c) => ({
+      ...c,
+      department_name: dM.get(String(c.department_id))?.name ?? null,
+      employee_name: eM.get(String(c.employee_id))?.name ?? null,
+      location_name: c.location_id ? lM.get(String(c.location_id))?.name ?? null : null,
+    }));
+
+    const repairs = (repRes.data || []).map((r) => ({
+      ...r,
+      repair_status_name: r.repair_status_id ? rsM.get(String(r.repair_status_id))?.name ?? null : null,
+      vendor_name: r.vendor_id ? vM.get(String(r.vendor_id))?.name ?? null : null,
+    }));
+
+    const movements = [
+      ...(outItemsRes.data || []).map((oi) => {
+        const p = outM.get(String(oi.outward_pass_id));
+        return {
+          movement_type: 'Outward',
+          pass_number: p?.pass_number ?? null,
+          movement_date: p?.outward_date ?? null,
+          counterparty: p?.destination_name ?? null,
+          approval_status: p?.approval_status ?? null,
+          return_status: p?.return_status ?? null,
+          qty: oi.quantity_outward,
+          quantity_returned: oi.quantity_returned,
+        };
+      }),
+      ...(inItemsRes.data || []).map((ii) => {
+        const p = inM.get(String(ii.inward_pass_id));
+        return {
+          movement_type: 'Inward',
+          pass_number: p?.pass_number ?? null,
+          movement_date: p?.inward_date ?? null,
+          counterparty: p?.vendor_id ? vM.get(String(p.vendor_id))?.name || 'Internal' : 'Internal',
+          approval_status: p?.approval_status ?? null,
+          return_status: '',
+          qty: ii.quantity_accepted,
+          quantity_returned: 0,
+        };
+      }),
+    ].sort((a, b) => String(b.movement_date || '').localeCompare(String(a.movement_date || '')));
+
+    res.json({ asset, documents: docsRes.data || [], custody, repairs, movements });
+    return;
+  }
+
   const asset = db
     .prepare(
       `SELECT a.*,
@@ -371,7 +713,7 @@ const assetSchema = z.object({
   renewal_date: z.string().optional().nullable(),
 });
 
-assetsRouter.post('/', requirePermission('assets', 'create'), (req: AuthenticatedRequest, res) => {
+assetsRouter.post('/', requirePermission('assets', 'create'), async (req: AuthenticatedRequest, res) => {
   const parsed = assetSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid asset details.' });
@@ -379,7 +721,113 @@ assetsRouter.post('/', requirePermission('assets', 'create'), (req: Authenticate
   }
   const d = parsed.data;
 
-  // Duplicate Serial Number & Asset Code Prevention (§24)
+  const supa = getSupabaseAdmin();
+  if (supa) {
+    const existing = await supaSelectAll<{ id: string; asset_code: string; serial_number: string | null }>(supa, 'assets');
+    if (d.serial_number && d.serial_number.trim()) {
+      const dupSn = existing.find((a) => a.serial_number?.toLowerCase() === d.serial_number!.trim().toLowerCase());
+      if (dupSn) {
+        res.status(409).json({
+          error: `Duplicate Serial Number blocked: '${d.serial_number}' is already registered under ${dupSn.asset_code}.`,
+        });
+        return;
+      }
+    }
+    if (existing.find((a) => a.asset_code.toLowerCase() === d.asset_code.toLowerCase())) {
+      res.status(409).json({ error: `Asset Code '${d.asset_code}' already exists.` });
+      return;
+    }
+
+    const uid = `AST-2026-${String(existing.length + 1).padStart(4, '0')}`;
+    const id = crypto.randomUUID();
+    const qrPayload = JSON.stringify({
+      system: 'HAM-GPMS',
+      hospital: 'Haria L G Rotary Hospital',
+      asset_uid: uid,
+      asset_code: d.asset_code,
+      serial_number: d.serial_number || null,
+    });
+
+    const { error } = await supa.from('assets').insert({
+      id,
+      asset_uid: uid,
+      asset_code: d.asset_code,
+      asset_name: d.asset_name,
+      category_id: d.category_id,
+      subcategory_id: d.subcategory_id || null,
+      asset_type_id: d.asset_type_id,
+      description: d.description || null,
+      manufacturer: d.manufacturer || null,
+      model_number: d.model_number || null,
+      serial_number: d.serial_number?.trim() || null,
+      barcode: d.barcode?.trim() || d.asset_code,
+      qr_code_payload: qrPayload,
+      quantity: d.quantity,
+      unit: d.unit,
+      purchase_date: d.purchase_date || null,
+      purchase_cost: d.purchase_cost,
+      invoice_number: d.invoice_number || null,
+      warranty_start_date: d.warranty_start_date || null,
+      warranty_end_date: d.warranty_end_date || null,
+      amc_start_date: d.amc_start_date || null,
+      amc_end_date: d.amc_end_date || null,
+      vendor_id: d.vendor_id || null,
+      current_department_id: d.current_department_id,
+      current_location_id: d.current_location_id || null,
+      assigned_employee_id: d.assigned_employee_id || null,
+      condition_id: d.condition_id,
+      status_id: d.status_id,
+      created_by: req.user!.id,
+    });
+    if (error) {
+      res.status(400).json({ error: error.message });
+      return;
+    }
+
+    if (d.assigned_employee_id) {
+      await supa.from('asset_custody').insert({
+        id: crypto.randomUUID(),
+        asset_id: id,
+        department_id: d.current_department_id,
+        employee_id: d.assigned_employee_id,
+        location_id: d.current_location_id || null,
+        assignment_date: todayDateIst(),
+        is_current: true,
+        remarks: 'Initial asset registration custody',
+        created_by: req.user!.id,
+      });
+    }
+
+    const { data: assetTypeRow } = await supa.from('asset_types').select('code').eq('id', d.asset_type_id).maybeSingle();
+    if (assetTypeRow?.code === 'INTANGIBLE') {
+      await supa.from('software_licenses').insert({
+        id: crypto.randomUUID(),
+        asset_id: id,
+        software_name: d.asset_name,
+        license_key_masked: d.license_key_masked || 'MASKED-KEY',
+        license_type: d.license_type || 'Enterprise Subscription',
+        seats_total: d.seats_total || Math.max(1, Math.round(d.quantity)),
+        seats_used: 0,
+        renewal_date: d.renewal_date || d.amc_end_date || d.warranty_end_date || null,
+        vendor_id: d.vendor_id || null,
+        department_id: d.current_department_id,
+        status: 'Active',
+      });
+    }
+
+    await supaWriteAuditLog(supa, {
+      userId: req.user!.id,
+      username: req.user!.username,
+      action: 'ASSET_CREATED',
+      module: 'Asset Registry',
+      recordId: id,
+      newValue: { asset_uid: uid, asset_code: d.asset_code, asset_name: d.asset_name, serial_number: d.serial_number },
+      ipAddress: req.ip,
+    });
+    res.status(201).json({ id, asset_uid: uid, message: 'Asset registered successfully.' });
+    return;
+  }
+
   if (d.serial_number && d.serial_number.trim()) {
     const dupSn = db
       .prepare('SELECT id, asset_code FROM assets WHERE lower(serial_number) = ?')
@@ -483,20 +931,78 @@ assetsRouter.post('/', requirePermission('assets', 'create'), (req: Authenticate
   res.status(201).json({ id, asset_uid: uid, message: 'Asset registered successfully.' });
 });
 
-assetsRouter.put('/:id', requirePermission('assets', 'edit'), (req: AuthenticatedRequest, res) => {
+assetsRouter.put('/:id', requirePermission('assets', 'edit'), async (req: AuthenticatedRequest, res) => {
   const { id } = req.params;
-  const previous = db.prepare('SELECT * FROM assets WHERE id = ?').get(id) as Record<string, unknown> | undefined;
-  if (!previous) {
-    res.status(404).json({ error: 'Asset not found.' });
-    return;
-  }
-
   const parsed = assetSchema.partial().safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: 'Invalid asset update.' });
     return;
   }
   const d = parsed.data;
+  const fields = [
+    'asset_name', 'category_id', 'subcategory_id', 'asset_type_id', 'description',
+    'manufacturer', 'model_number', 'serial_number', 'quantity', 'unit',
+    'purchase_date', 'purchase_cost', 'invoice_number', 'warranty_start_date',
+    'warranty_end_date', 'amc_start_date', 'amc_end_date', 'vendor_id',
+    'current_department_id', 'current_location_id', 'assigned_employee_id',
+    'condition_id', 'status_id',
+  ] as const;
+
+  const supa = getSupabaseAdmin();
+  if (supa) {
+    const { data: previous } = await supa.from('assets').select('*').eq('id', id).maybeSingle();
+    if (!previous) {
+      res.status(404).json({ error: 'Asset not found.' });
+      return;
+    }
+
+    if (d.serial_number && d.serial_number.trim().toLowerCase() !== String(previous.serial_number || '').toLowerCase()) {
+      const all = await supaSelectAll<{ id: string; serial_number: string | null }>(supa, 'assets');
+      if (all.find((a) => a.id !== id && a.serial_number?.toLowerCase() === d.serial_number!.trim().toLowerCase())) {
+        res.status(409).json({ error: `Duplicate serial number '${d.serial_number}' already exists.` });
+        return;
+      }
+    }
+
+    const patch: Record<string, unknown> = { updated_at: nowIsoIst() };
+    let count = 0;
+    for (const f of fields) {
+      if ((d as Record<string, unknown>)[f] !== undefined) {
+        const val = (d as Record<string, unknown>)[f];
+        patch[f] = val === '' ? null : val;
+        count++;
+      }
+    }
+    if (count === 0) {
+      res.status(400).json({ error: 'No fields to update.' });
+      return;
+    }
+
+    const { data: updated, error } = await supa.from('assets').update(patch).eq('id', id).select('*').single();
+    if (error) {
+      res.status(400).json({ error: error.message });
+      return;
+    }
+
+    await supaWriteAuditLog(supa, {
+      userId: req.user!.id,
+      username: req.user!.username,
+      action: 'ASSET_MODIFIED',
+      module: 'Asset Registry',
+      recordId: id,
+      previousValue: previous,
+      newValue: updated,
+      ipAddress: req.ip,
+    });
+    res.json({ asset: updated });
+    return;
+  }
+
+  const previous = db.prepare('SELECT * FROM assets WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+  if (!previous) {
+    res.status(404).json({ error: 'Asset not found.' });
+    return;
+  }
 
   if (d.serial_number && d.serial_number.trim().toLowerCase() !== String(previous.serial_number || '').toLowerCase()) {
     const dupSn = db
@@ -507,15 +1013,6 @@ assetsRouter.put('/:id', requirePermission('assets', 'edit'), (req: Authenticate
       return;
     }
   }
-
-  const fields = [
-    'asset_name', 'category_id', 'subcategory_id', 'asset_type_id', 'description',
-    'manufacturer', 'model_number', 'serial_number', 'quantity', 'unit',
-    'purchase_date', 'purchase_cost', 'invoice_number', 'warranty_start_date',
-    'warranty_end_date', 'amc_start_date', 'amc_end_date', 'vendor_id',
-    'current_department_id', 'current_location_id', 'assigned_employee_id',
-    'condition_id', 'status_id',
-  ] as const;
 
   const updates: string[] = [];
   const params: SqlVal[] = [];
@@ -550,10 +1047,67 @@ assetsRouter.put('/:id', requirePermission('assets', 'edit'), (req: Authenticate
   res.json({ asset: updated });
 });
 
-assetsRouter.post('/import', requirePermission('assets', 'create'), (req: AuthenticatedRequest, res) => {
+assetsRouter.post('/import', requirePermission('assets', 'create'), async (req: AuthenticatedRequest, res) => {
   const rows = Array.isArray(req.body?.rows) ? (req.body.rows as Record<string, unknown>[]) : [];
   if (rows.length === 0) {
     res.status(400).json({ error: 'No asset rows supplied.' });
+    return;
+  }
+
+  const supa = getSupabaseAdmin();
+  if (supa) {
+    const [{ data: defType }, { data: defCat }, { data: defDept }, { data: defCond }, { data: defStat }] =
+      await Promise.all([
+        supa.from('asset_types').select('id').eq('code', 'FIXED').maybeSingle(),
+        supa.from('asset_categories').select('id').limit(1).maybeSingle(),
+        supa.from('departments').select('id').limit(1).maybeSingle(),
+        supa.from('asset_conditions').select('id').eq('code', 'GOOD').maybeSingle(),
+        supa.from('asset_statuses').select('id').eq('code', 'ACT').maybeSingle(),
+      ]);
+
+    let inserted = 0;
+    const errors: string[] = [];
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i];
+      const code = String(r.asset_code || '').trim();
+      const name = String(r.asset_name || '').trim();
+      if (!code || !name) {
+        errors.push(`Row ${i + 1}: asset_code and asset_name required.`);
+        continue;
+      }
+      const id = crypto.randomUUID();
+      const uid = `AST-2026-IMP-${String(Date.now()).slice(-4)}-${i + 1}`;
+      const { error } = await supa.from('assets').insert({
+        id,
+        asset_uid: uid,
+        asset_code: code,
+        asset_name: name,
+        category_id: String(r.category_id || defCat?.id),
+        asset_type_id: String(r.asset_type_id || defType?.id),
+        manufacturer: r.manufacturer ? String(r.manufacturer) : null,
+        model_number: r.model_number ? String(r.model_number) : null,
+        serial_number: r.serial_number ? String(r.serial_number) : null,
+        barcode: code,
+        qr_code_payload: JSON.stringify({ system: 'HAM-GPMS', asset_code: code, asset_uid: uid }),
+        quantity: Number(r.quantity || 1),
+        purchase_cost: Number(r.purchase_cost || 0),
+        current_department_id: String(r.current_department_id || defDept?.id),
+        condition_id: String(r.condition_id || defCond?.id),
+        status_id: String(r.status_id || defStat?.id),
+        created_by: req.user!.id,
+      });
+      if (error) errors.push(`Row ${i + 1} (${code}): ${error.message}`);
+      else inserted++;
+    }
+    await supaWriteAuditLog(supa, {
+      userId: req.user!.id,
+      username: req.user!.username,
+      action: 'ASSETS_BULK_IMPORTED',
+      module: 'Asset Registry',
+      newValue: { inserted, failed: errors.length },
+      ipAddress: req.ip,
+    });
+    res.json({ inserted, errors });
     return;
   }
 
@@ -624,7 +1178,7 @@ assetsRouter.post('/import', requirePermission('assets', 'create'), (req: Authen
   res.json({ inserted, errors });
 });
 
-// Document Upload & Authenticated Download (Path-confined)
+// Document Upload & Authenticated Download
 const uploadSchema = z.object({
   bucket: z.string().min(1),
   file_name: z.string().min(1).max(180),
@@ -657,6 +1211,42 @@ assetsRouter.post('/documents/upload', async (req: AuthenticatedRequest, res) =>
 
   const safeName = path.basename(d.file_name).replace(/[^a-zA-Z0-9._-]/g, '_');
   const uniqueName = `${Date.now()}_${crypto.randomBytes(4).toString('hex')}_${safeName}`;
+  const docId = crypto.randomUUID();
+  const relPath = `${d.bucket}/${uniqueName}`;
+
+  const supa = getSupabaseAdmin();
+  if (supa) {
+    const { error: upErr } = await supa.storage.from(d.bucket).upload(uniqueName, buf, { contentType: d.mime_type });
+    if (upErr) {
+      res.status(400).json({ error: `Supabase Storage Error: ${upErr.message}` });
+      return;
+    }
+
+    const basePayload = {
+      id: docId,
+      asset_id: d.asset_id || null,
+      bucket: d.bucket,
+      file_name: safeName,
+      storage_path: relPath,
+      mime_type: d.mime_type,
+      file_size: buf.length,
+      document_type: d.document_type || 'General',
+      uploaded_by: req.user!.id,
+    };
+
+    const { error: dbErr } = await supa.from('asset_documents').insert({
+      ...basePayload,
+      related_module: d.related_module || null,
+      related_id: d.related_id || null,
+    });
+    if (dbErr && dbErr.message.includes('related_module')) {
+      await supa.from('asset_documents').insert(basePayload);
+    }
+
+    res.status(201).json({ id: docId, file_name: safeName, storage_path: relPath });
+    return;
+  }
+
   const bucketDir = path.resolve(UPLOADS_ROOT, d.bucket);
   if (!bucketDir.startsWith(UPLOADS_ROOT + path.sep)) {
     res.status(400).json({ error: 'Invalid storage path.' });
@@ -672,14 +1262,6 @@ assetsRouter.post('/documents/upload', async (req: AuthenticatedRequest, res) =>
 
   fs.writeFileSync(fullPath, buf);
 
-  // Sync to Supabase Storage if configured
-  const supa = getSupabaseAdmin();
-  if (supa) {
-    await supa.storage.from(d.bucket).upload(uniqueName, buf, { contentType: d.mime_type }).catch(() => null);
-  }
-
-  const docId = crypto.randomUUID();
-  const relPath = `${d.bucket}/${uniqueName}`;
   db.prepare(
     `INSERT INTO asset_documents (id, asset_id, bucket, file_name, storage_path, mime_type, file_size, document_type, related_module, related_id, uploaded_by)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
@@ -701,6 +1283,28 @@ assetsRouter.post('/documents/upload', async (req: AuthenticatedRequest, res) =>
 });
 
 assetsRouter.get('/documents/:id/download', async (req, res) => {
+  const supa = getSupabaseAdmin();
+  if (supa) {
+    const { data: doc } = await supa.from('asset_documents').select('*').eq('id', req.params.id).maybeSingle();
+    if (!doc) {
+      res.status(404).json({ error: 'Document not found.' });
+      return;
+    }
+    const objectKey = String(doc.storage_path).startsWith(`${doc.bucket}/`)
+      ? String(doc.storage_path).slice(String(doc.bucket).length + 1)
+      : String(doc.storage_path);
+    const { data: fileBlob, error } = await supa.storage.from(String(doc.bucket)).download(objectKey);
+    if (error || !fileBlob) {
+      res.status(404).json({ error: 'Document file missing on Supabase Storage.' });
+      return;
+    }
+    const buf = Buffer.from(await fileBlob.arrayBuffer());
+    res.setHeader('Content-Type', String(doc.mime_type || 'application/octet-stream'));
+    res.setHeader('Content-Disposition', `attachment; filename="${doc.file_name}"`);
+    res.send(buf);
+    return;
+  }
+
   const doc = db.prepare('SELECT * FROM asset_documents WHERE id = ?').get(req.params.id) as
     | { bucket: string; file_name: string; storage_path: string; mime_type: string }
     | undefined;

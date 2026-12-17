@@ -17,15 +17,19 @@ Run the SQL migrations in order inside your Supabase SQL Editor:
 1. `supabase/migrations/001_schema.sql` — 43+ normalized tables, foreign keys, indexes, and generated `quantity_pending` column.
 2. `supabase/migrations/002_functions_and_rls.sql` — `generate_document_number`, `fn_prevent_self_approval`, `fn_reconcile_inward_return`, and Row Level Security policies.
 3. `supabase/migrations/003_seed.sql` — Default roles, departments, prefixes, and system settings.
+4. `supabase/migrations/004_vercel_runtime.sql` — Login history table and runtime alignment columns for serverless API operations.
 
 Configure Storage buckets in Supabase: `asset-images`, `purchase-invoices`, `inward-documents`, `outward-documents`, `repair-documents`, `vendor-quotations`, `gate-pass-pdfs`, `verification-documents`.
 
 ## Environment Variables
-Copy `.env.example` to `.env` and populate:
+Copy `.env.example` to `.env` (or configure in Vercel Project Settings -> Environment Variables):
 - `SUPABASE_URL` / `NEXT_PUBLIC_SUPABASE_URL`
 - `SUPABASE_ANON_KEY` / `NEXT_PUBLIC_SUPABASE_ANON_KEY`
 - `SUPABASE_SERVICE_ROLE_KEY` (strictly server-side; never expose to the browser)
 - `SESSION_SECRET` (production signing secret)
+
+## Vercel Deployment
+The repository includes `vercel.json` and `api/index.ts`, which expose the Express `/api/*` backend as a Vercel Serverless Function backed by Supabase Auth, PostgreSQL, and Storage. After setting the environment variables in Vercel and running migrations `001`–`004` in Supabase, deploy to Vercel and open the app URL to see the first-run **Create Super Administrator** setup screen.
 
 ## Local Run & Build
 - `npm install`

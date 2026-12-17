@@ -3,6 +3,8 @@ import { Router } from 'express';
 import { z } from 'zod';
 import { type AuthenticatedRequest, requireAuth, requirePermission } from '../auth.ts';
 import { db, nowIsoIst, type SqlVal, toSqlVal, writeAuditLog, writeMasterChangeLog } from '../db.ts';
+import { supaWriteAuditLog, supaWriteMasterChangeLog } from '../supaStore.ts';
+import { getSupabaseAdmin } from '../supabaseAdmin.ts';
 
 export const mastersRouter = Router();
 mastersRouter.use(requireAuth);
@@ -246,41 +248,104 @@ export const MASTER_CONFIGS: Record<string, MasterConfig> = {
   },
 };
 
-// Dynamic Bundle for All Dropdowns (Active by default, or all if requested)
-mastersRouter.get('/bundle', (req, res) => {
+function sanitizeMasterPayload(cfg: MasterConfig, body: Record<string, unknown>, id?: string): Record<string, unknown> {
+  const rec: Record<string, unknown> = id ? { id } : {};
+  for (const col of cfg.columns) {
+    if (body[col] !== undefined) {
+      const v = body[col];
+      if (col === 'requires_return' || col === 'is_current') {
+        rec[col] = Boolean(v === true || v === 1 || v === '1' || v === 'true');
+      } else if (col === 'next_sequence') {
+        rec[col] = Number(v || 1);
+      } else {
+        rec[col] = v === '' ? null : v;
+      }
+    }
+  }
+  return rec;
+}
+
+// Dynamic Bundle for All Dropdowns
+mastersRouter.get('/bundle', async (req, res) => {
   const includeInactive = req.query.includeInactive === 'true';
+  const supa = getSupabaseAdmin();
+
+  if (supa) {
+    const entries = Object.entries(MASTER_CONFIGS);
+    const results = await Promise.all(
+      entries.map(async ([key, cfg]) => {
+        let q = supa.from(cfg.table).select('*').order(cfg.orderBy, { ascending: true });
+        if (!includeInactive) q = q.eq('is_active', true);
+        const { data } = await q;
+        return [key, data || []] as const;
+      })
+    );
+    const bundle: Record<string, unknown[]> = Object.fromEntries(results);
+    const { data: roles } = await supa
+      .from('roles')
+      .select('id, code, name, description, is_active')
+      .eq('is_active', true)
+      .order('name', { ascending: true });
+    bundle.roles = roles || [];
+    res.json(bundle);
+    return;
+  }
+
   const where = includeInactive ? '' : 'WHERE is_active = 1';
   const bundle: Record<string, unknown[]> = {};
-
   for (const [key, cfg] of Object.entries(MASTER_CONFIGS)) {
     bundle[key] = db.prepare(`SELECT * FROM ${cfg.table} ${where} ORDER BY ${cfg.orderBy}`).all();
   }
   bundle.roles = db.prepare('SELECT id, code, name, description, is_active FROM roles WHERE is_active = 1 ORDER BY name').all();
-
   res.json(bundle);
 });
 
-mastersRouter.get('/history/logs', requirePermission('masters', 'view'), (_req, res) => {
+mastersRouter.get('/history/logs', requirePermission('masters', 'view'), async (_req, res) => {
+  const supa = getSupabaseAdmin();
+  if (supa) {
+    const { data } = await supa
+      .from('master_change_logs')
+      .select('*')
+      .order('created_at', { ascending: false })
+      .limit(300);
+    res.json({ logs: data || [] });
+    return;
+  }
+
   const logs = db
     .prepare('SELECT * FROM master_change_logs ORDER BY created_at DESC LIMIT 300')
     .all();
   res.json({ logs });
 });
 
-mastersRouter.get('/:masterKey', (req, res) => {
+mastersRouter.get('/:masterKey', async (req, res) => {
   const cfg = MASTER_CONFIGS[req.params.masterKey];
   if (!cfg) {
     res.status(404).json({ error: 'Unknown master table.' });
     return;
   }
   const activeOnly = req.query.activeOnly === 'true';
+
+  const supa = getSupabaseAdmin();
+  if (supa) {
+    let q = supa.from(cfg.table).select('*').order(cfg.orderBy, { ascending: true });
+    if (activeOnly) q = q.eq('is_active', true);
+    const { data, error } = await q;
+    if (error) {
+      res.status(500).json({ error: error.message });
+      return;
+    }
+    res.json({ items: data || [], label: cfg.label });
+    return;
+  }
+
   const rows = db
     .prepare(`SELECT * FROM ${cfg.table} ${activeOnly ? 'WHERE is_active = 1' : ''} ORDER BY ${cfg.orderBy}`)
     .all();
   res.json({ items: rows, label: cfg.label });
 });
 
-mastersRouter.post('/:masterKey', requirePermission('masters', 'create'), (req: AuthenticatedRequest, res) => {
+mastersRouter.post('/:masterKey', requirePermission('masters', 'create'), async (req: AuthenticatedRequest, res) => {
   const cfg = MASTER_CONFIGS[req.params.masterKey];
   if (!cfg) {
     res.status(404).json({ error: 'Unknown master table.' });
@@ -295,9 +360,44 @@ mastersRouter.post('/:masterKey', requirePermission('masters', 'create'), (req: 
   }
 
   const id = crypto.randomUUID();
+  const supa = getSupabaseAdmin();
+  if (supa) {
+    const payload = sanitizeMasterPayload(cfg, body, id);
+    let { data: created, error } = await supa.from(cfg.table).insert(payload).select('*').single();
+    if (error && error.message.includes('description') && 'description' in payload) {
+      const { description: _d, ...withoutDesc } = payload;
+      const retry = await supa.from(cfg.table).insert(withoutDesc).select('*').single();
+      created = retry.data;
+      error = retry.error;
+    }
+    if (error) {
+      res.status(400).json({ error: error.message });
+      return;
+    }
+
+    await supaWriteMasterChangeLog(supa, {
+      masterTable: cfg.table,
+      recordId: id,
+      action: 'CREATED',
+      changedBy: req.user!.id,
+      changedByUsername: req.user!.username,
+      newValue: created,
+    });
+    await supaWriteAuditLog(supa, {
+      userId: req.user!.id,
+      username: req.user!.username,
+      action: 'MASTER_CREATED',
+      module: cfg.label,
+      recordId: id,
+      newValue: created,
+      ipAddress: req.ip,
+    });
+    res.status(201).json({ item: created });
+    return;
+  }
+
   const cols = ['id', ...cfg.columns.filter((c) => body[c] !== undefined)];
   const vals: SqlVal[] = [id, ...cfg.columns.filter((c) => body[c] !== undefined).map((c) => toSqlVal(body[c]))];
-
   const placeholders = cols.map(() => '?').join(', ');
   try {
     db.prepare(`INSERT INTO ${cfg.table} (${cols.join(', ')}) VALUES (${placeholders})`).run(...vals);
@@ -307,7 +407,6 @@ mastersRouter.post('/:masterKey', requirePermission('masters', 'create'), (req: 
   }
 
   const created = db.prepare(`SELECT * FROM ${cfg.table} WHERE id = ?`).get(id);
-
   writeMasterChangeLog({
     masterTable: cfg.table,
     recordId: id,
@@ -329,23 +428,74 @@ mastersRouter.post('/:masterKey', requirePermission('masters', 'create'), (req: 
   res.status(201).json({ item: created });
 });
 
-mastersRouter.put('/:masterKey/:id', requirePermission('masters', 'edit'), (req: AuthenticatedRequest, res) => {
+mastersRouter.put('/:masterKey/:id', requirePermission('masters', 'edit'), async (req: AuthenticatedRequest, res) => {
   const cfg = MASTER_CONFIGS[req.params.masterKey];
   if (!cfg) {
     res.status(404).json({ error: 'Unknown master table.' });
     return;
   }
   const { id } = req.params;
+  const body = (req.body || {}) as Record<string, unknown>;
+
+  const supa = getSupabaseAdmin();
+  if (supa) {
+    const { data: previous } = await supa.from(cfg.table).select('*').eq('id', id).maybeSingle();
+    if (!previous) {
+      res.status(404).json({ error: 'Master record not found.' });
+      return;
+    }
+    const patch = sanitizeMasterPayload(cfg, body);
+    if (Object.keys(patch).length === 0) {
+      res.status(400).json({ error: 'No fields provided for update.' });
+      return;
+    }
+    if (['departments', 'designations', 'employees', 'locations', 'vendors', 'asset_categories', 'asset_subcategories'].includes(cfg.table)) {
+      patch.updated_at = nowIsoIst();
+    }
+
+    let { data: updated, error } = await supa.from(cfg.table).update(patch).eq('id', id).select('*').single();
+    if (error && error.message.includes('description') && 'description' in patch) {
+      const { description: _d, ...withoutDesc } = patch;
+      const retry = await supa.from(cfg.table).update(withoutDesc).eq('id', id).select('*').single();
+      updated = retry.data;
+      error = retry.error;
+    }
+    if (error) {
+      res.status(400).json({ error: error.message });
+      return;
+    }
+
+    await supaWriteMasterChangeLog(supa, {
+      masterTable: cfg.table,
+      recordId: id,
+      action: 'UPDATED',
+      changedBy: req.user!.id,
+      changedByUsername: req.user!.username,
+      previousValue: previous,
+      newValue: updated,
+    });
+    await supaWriteAuditLog(supa, {
+      userId: req.user!.id,
+      username: req.user!.username,
+      action: 'MASTER_UPDATED',
+      module: cfg.label,
+      recordId: id,
+      previousValue: previous,
+      newValue: updated,
+      ipAddress: req.ip,
+    });
+    res.json({ item: updated });
+    return;
+  }
+
   const previous = db.prepare(`SELECT * FROM ${cfg.table} WHERE id = ?`).get(id);
   if (!previous) {
     res.status(404).json({ error: 'Master record not found.' });
     return;
   }
 
-  const body = (req.body || {}) as Record<string, unknown>;
   const updates: string[] = [];
   const params: SqlVal[] = [];
-
   for (const col of cfg.columns) {
     if (body[col] !== undefined) {
       updates.push(`${col} = ?`);
@@ -356,10 +506,7 @@ mastersRouter.put('/:masterKey/:id', requirePermission('masters', 'edit'), (req:
     res.status(400).json({ error: 'No fields provided for update.' });
     return;
   }
-
-  // Only update updated_at if table has it
-  const hasUpdatedAt = ['departments', 'designations', 'employees', 'locations', 'vendors', 'asset_categories', 'asset_subcategories'].includes(cfg.table);
-  if (hasUpdatedAt) {
+  if (['departments', 'designations', 'employees', 'locations', 'vendors', 'asset_categories', 'asset_subcategories'].includes(cfg.table)) {
     updates.push('updated_at = ?');
     params.push(nowIsoIst());
   }
@@ -373,7 +520,6 @@ mastersRouter.put('/:masterKey/:id', requirePermission('masters', 'edit'), (req:
   }
 
   const updated = db.prepare(`SELECT * FROM ${cfg.table} WHERE id = ?`).get(id);
-
   writeMasterChangeLog({
     masterTable: cfg.table,
     recordId: id,
@@ -397,7 +543,7 @@ mastersRouter.put('/:masterKey/:id', requirePermission('masters', 'edit'), (req:
   res.json({ item: updated });
 });
 
-mastersRouter.patch('/:masterKey/:id/status', requirePermission('masters', 'edit'), (req: AuthenticatedRequest, res) => {
+mastersRouter.patch('/:masterKey/:id/status', requirePermission('masters', 'edit'), async (req: AuthenticatedRequest, res) => {
   const cfg = MASTER_CONFIGS[req.params.masterKey];
   if (!cfg) {
     res.status(404).json({ error: 'Unknown master table.' });
@@ -409,6 +555,49 @@ mastersRouter.patch('/:masterKey/:id/status', requirePermission('masters', 'edit
     return;
   }
   const { id } = req.params;
+  const actionLabel = parsed.data.is_active ? 'ACTIVATED' : 'DEACTIVATED';
+
+  const supa = getSupabaseAdmin();
+  if (supa) {
+    const { data: previous } = await supa.from(cfg.table).select('*').eq('id', id).maybeSingle();
+    if (!previous) {
+      res.status(404).json({ error: 'Master record not found.' });
+      return;
+    }
+    const { data: updated, error } = await supa
+      .from(cfg.table)
+      .update({ is_active: parsed.data.is_active })
+      .eq('id', id)
+      .select('*')
+      .single();
+    if (error) {
+      res.status(400).json({ error: error.message });
+      return;
+    }
+
+    await supaWriteMasterChangeLog(supa, {
+      masterTable: cfg.table,
+      recordId: id,
+      action: actionLabel,
+      changedBy: req.user!.id,
+      changedByUsername: req.user!.username,
+      previousValue: previous,
+      newValue: updated,
+    });
+    await supaWriteAuditLog(supa, {
+      userId: req.user!.id,
+      username: req.user!.username,
+      action: `MASTER_${actionLabel}`,
+      module: cfg.label,
+      recordId: id,
+      previousValue: previous,
+      newValue: updated,
+      ipAddress: req.ip,
+    });
+    res.json({ item: updated });
+    return;
+  }
+
   const previous = db.prepare(`SELECT * FROM ${cfg.table} WHERE id = ?`).get(id);
   if (!previous) {
     res.status(404).json({ error: 'Master record not found.' });
@@ -417,7 +606,6 @@ mastersRouter.patch('/:masterKey/:id/status', requirePermission('masters', 'edit
 
   db.prepare(`UPDATE ${cfg.table} SET is_active = ? WHERE id = ?`).run(parsed.data.is_active ? 1 : 0, id);
   const updated = db.prepare(`SELECT * FROM ${cfg.table} WHERE id = ?`).get(id);
-  const actionLabel = parsed.data.is_active ? 'ACTIVATED' : 'DEACTIVATED';
 
   writeMasterChangeLog({
     masterTable: cfg.table,
@@ -442,7 +630,7 @@ mastersRouter.patch('/:masterKey/:id/status', requirePermission('masters', 'edit
   res.json({ item: updated });
 });
 
-mastersRouter.post('/:masterKey/import', requirePermission('masters', 'create'), (req: AuthenticatedRequest, res) => {
+mastersRouter.post('/:masterKey/import', requirePermission('masters', 'create'), async (req: AuthenticatedRequest, res) => {
   const cfg = MASTER_CONFIGS[req.params.masterKey];
   if (!cfg) {
     res.status(404).json({ error: 'Unknown master table.' });
@@ -456,6 +644,36 @@ mastersRouter.post('/:masterKey/import', requirePermission('masters', 'create'),
 
   let inserted = 0;
   const errors: string[] = [];
+
+  const supa = getSupabaseAdmin();
+  if (supa) {
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i];
+      const missing = cfg.required.filter((col) => !r[col] || String(r[col]).trim() === '');
+      if (missing.length > 0) {
+        errors.push(`Row ${i + 1}: missing ${missing.join(', ')}`);
+        continue;
+      }
+      const id = crypto.randomUUID();
+      const payload = sanitizeMasterPayload(cfg, r, id);
+      const { error } = await supa.from(cfg.table).insert(payload);
+      if (error) {
+        errors.push(`Row ${i + 1}: ${error.message}`);
+      } else {
+        inserted++;
+      }
+    }
+    await supaWriteMasterChangeLog(supa, {
+      masterTable: cfg.table,
+      recordId: 'BULK_IMPORT',
+      action: 'BULK_IMPORT',
+      changedBy: req.user!.id,
+      changedByUsername: req.user!.username,
+      newValue: { inserted, skipped: errors.length },
+    });
+    res.json({ inserted, errors });
+    return;
+  }
 
   db.exec('BEGIN');
   try {

@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import type { NextFunction, Request, Response } from 'express';
 import { db } from './db.ts';
+import { getSupabaseAdmin } from './supabaseAdmin.ts';
 
 const EPHEMERAL_SECRET = crypto.randomBytes(32).toString('hex');
 
@@ -84,7 +85,62 @@ export interface AuthenticatedRequest extends Request {
   user?: AuthenticatedUser;
 }
 
-export function loadUserWithPermissions(userId: string): AuthenticatedUser | null {
+export async function loadUserWithPermissions(userId: string): Promise<AuthenticatedUser | null> {
+  const supa = getSupabaseAdmin();
+  if (supa) {
+    const { data: prof } = await supa.from('profiles').select('*').eq('id', userId).maybeSingle();
+    if (!prof || prof.account_status !== 'Active') return null;
+
+    if (prof.account_expiry_date) {
+      const todayIst = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+      if (String(prof.account_expiry_date) < todayIst) return null;
+    }
+
+    const [{ data: role }, { data: dept }, { data: desig }, { data: rpRows }, { data: permRows }] = await Promise.all([
+      supa.from('roles').select('id, code, name').eq('id', prof.role_id).maybeSingle(),
+      prof.department_id
+        ? supa.from('departments').select('name').eq('id', prof.department_id).maybeSingle()
+        : Promise.resolve({ data: null }),
+      prof.designation_id
+        ? supa.from('designations').select('name').eq('id', prof.designation_id).maybeSingle()
+        : Promise.resolve({ data: null }),
+      supa.from('role_permissions').select('permission_id, granted').eq('role_id', prof.role_id).eq('granted', true),
+      supa.from('permissions').select('id, module, action'),
+    ]);
+
+    if (!role) return null;
+
+    const permMap = new Map<string, { module: string; action: string }>();
+    for (const p of permRows || []) permMap.set(String(p.id), { module: String(p.module), action: String(p.action) });
+
+    const permissions: Record<string, string[]> = {};
+    for (const rp of rpRows || []) {
+      const pm = permMap.get(String(rp.permission_id));
+      if (!pm) continue;
+      if (!permissions[pm.module]) permissions[pm.module] = [];
+      permissions[pm.module].push(pm.action);
+    }
+
+    return {
+      id: String(prof.id),
+      employee_id: String(prof.employee_id),
+      employee_name: String(prof.employee_name),
+      username: String(prof.username),
+      email: String(prof.email),
+      mobile_number: prof.mobile_number ? String(prof.mobile_number) : null,
+      department_id: prof.department_id ? String(prof.department_id) : null,
+      department_name: dept?.name ? String(dept.name) : null,
+      designation_id: prof.designation_id ? String(prof.designation_id) : null,
+      designation_name: desig?.name ? String(desig.name) : null,
+      role_id: String(role.id),
+      role_code: String(role.code),
+      role_name: String(role.name),
+      account_status: String(prof.account_status),
+      password_change_required: Boolean(prof.password_change_required),
+      permissions,
+    };
+  }
+
   const row = db
     .prepare(
       `SELECT p.id, p.employee_id, p.employee_name, p.username, p.email, p.mobile_number,
@@ -143,7 +199,7 @@ export function loadUserWithPermissions(userId: string): AuthenticatedUser | nul
   };
 }
 
-export function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
+export async function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
   const authHeader = req.headers.authorization;
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
     res.status(401).json({ error: 'Authentication required.' });
@@ -155,13 +211,17 @@ export function requireAuth(req: AuthenticatedRequest, res: Response, next: Next
     res.status(401).json({ error: 'Session expired or invalid.' });
     return;
   }
-  const user = loadUserWithPermissions(payload.userId);
-  if (!user) {
-    res.status(401).json({ error: 'Account inactive, expired, or unavailable.' });
-    return;
+  try {
+    const user = await loadUserWithPermissions(payload.userId);
+    if (!user) {
+      res.status(401).json({ error: 'Account inactive, expired, or unavailable.' });
+      return;
+    }
+    req.user = user;
+    next();
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Authentication lookup failed.' });
   }
-  req.user = user;
-  next();
 }
 
 export function hasPermission(user: AuthenticatedUser, module: string, action: string): boolean {

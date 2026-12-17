@@ -12,6 +12,14 @@ import {
   toSqlVal,
   writeAuditLog,
 } from '../db.ts';
+import {
+  indexBy,
+  supaCreateNotification,
+  supaGenerateDocumentNumber,
+  supaSelectAll,
+  supaWriteAuditLog,
+} from '../supaStore.ts';
+import { getSupabaseAdmin } from '../supabaseAdmin.ts';
 
 export const opsRouter = Router();
 opsRouter.use(requireAuth);
@@ -19,7 +27,38 @@ opsRouter.use(requireAuth);
 // ============================================================================
 // APPROVAL WORKFLOWS & MULTI-LEVEL APPROVALS (§10)
 // ============================================================================
-opsRouter.get('/workflows', requirePermission('masters', 'view'), (_req, res) => {
+opsRouter.get('/workflows', requirePermission('masters', 'view'), async (_req, res) => {
+  const supa = getSupabaseAdmin();
+  if (supa) {
+    const [workflows, steps, depts, cats, roles] = await Promise.all([
+      supaSelectAll<Record<string, unknown>>(supa, 'approval_workflows', 'created_at', false),
+      supaSelectAll<Record<string, unknown>>(supa, 'approval_steps', 'sequence_number', true),
+      supaSelectAll<Record<string, unknown>>(supa, 'departments'),
+      supaSelectAll<Record<string, unknown>>(supa, 'asset_categories'),
+      supaSelectAll<Record<string, unknown>>(supa, 'roles'),
+    ]);
+    const dM = indexBy(depts);
+    const cM = indexBy(cats);
+    const rM = indexBy(roles);
+
+    const enrichedSteps: Array<Record<string, unknown>> = steps.map((s) => ({
+      ...s,
+      approver_role_name: rM.get(String(s.approver_role_id))?.name ?? null,
+      approver_department_name: s.approver_department_id
+        ? dM.get(String(s.approver_department_id))?.name ?? null
+        : null,
+    }));
+
+    const enriched = workflows.map((wf) => ({
+      ...wf,
+      department_name: wf.department_id ? dM.get(String(wf.department_id))?.name ?? null : null,
+      category_name: wf.asset_category_id ? cM.get(String(wf.asset_category_id))?.name ?? null : null,
+      steps: enrichedSteps.filter((s) => String(s.workflow_id) === String(wf.id)),
+    }));
+    res.json({ workflows: enriched });
+    return;
+  }
+
   const workflows = db
     .prepare(
       `SELECT w.*, d.name AS department_name, ac.name AS category_name
@@ -47,7 +86,7 @@ opsRouter.get('/workflows', requirePermission('masters', 'view'), (_req, res) =>
   res.json({ workflows: enriched });
 });
 
-opsRouter.post('/workflows', requirePermission('masters', 'configure'), (req: AuthenticatedRequest, res) => {
+opsRouter.post('/workflows', requirePermission('masters', 'configure'), async (req: AuthenticatedRequest, res) => {
   const schema = z.object({
     workflow_name: z.string().min(2),
     movement_type: z.enum(['Outward', 'Inward', 'Transfer', 'Repair']),
@@ -71,6 +110,51 @@ opsRouter.post('/workflows', requirePermission('masters', 'configure'), (req: Au
   }
   const d = parsed.data;
   const wfId = crypto.randomUUID();
+
+  const supa = getSupabaseAdmin();
+  if (supa) {
+    const { error: wfErr } = await supa.from('approval_workflows').insert({
+      id: wfId,
+      workflow_name: d.workflow_name,
+      department_id: d.department_id || null,
+      asset_category_id: d.asset_category_id || null,
+      movement_type: d.movement_type,
+      is_active: true,
+    });
+    if (wfErr) {
+      res.status(500).json({ error: wfErr.message });
+      return;
+    }
+
+    const { error: stErr } = await supa.from('approval_steps').insert(
+      d.steps.map((s) => ({
+        id: crypto.randomUUID(),
+        workflow_id: wfId,
+        approval_level: s.sequence_number,
+        approver_role_id: s.approver_role_id,
+        approver_department_id: s.approver_department_id || null,
+        sequence_number: s.sequence_number,
+        is_mandatory: s.is_mandatory,
+        is_active: true,
+      }))
+    );
+    if (stErr) {
+      res.status(500).json({ error: stErr.message });
+      return;
+    }
+
+    await supaWriteAuditLog(supa, {
+      userId: req.user!.id,
+      username: req.user!.username,
+      action: 'APPROVAL_WORKFLOW_CREATED',
+      module: 'Approval Workflows',
+      recordId: wfId,
+      newValue: d,
+      ipAddress: req.ip,
+    });
+    res.status(201).json({ id: wfId });
+    return;
+  }
 
   db.exec('BEGIN');
   try {
@@ -112,7 +196,54 @@ opsRouter.post('/workflows', requirePermission('masters', 'configure'), (req: Au
   res.status(201).json({ id: wfId });
 });
 
-opsRouter.get('/approvals/queue', requirePermission('approvals', 'view'), (_req, res) => {
+opsRouter.get('/approvals/queue', requirePermission('approvals', 'view'), async (_req, res) => {
+  const supa = getSupabaseAdmin();
+  if (supa) {
+    const [passes, items, depts, profiles, purposes, txns] = await Promise.all([
+      supaSelectAll<Record<string, unknown>>(supa, 'outward_gate_passes', 'created_at', false),
+      supaSelectAll<Record<string, unknown>>(supa, 'outward_gate_pass_items'),
+      supaSelectAll<Record<string, unknown>>(supa, 'departments'),
+      supaSelectAll<Record<string, unknown>>(supa, 'profiles'),
+      supaSelectAll<Record<string, unknown>>(supa, 'outward_purposes'),
+      supaSelectAll<Record<string, unknown>>(supa, 'approval_transactions', 'step_sequence', true),
+    ]);
+
+    const dM = indexBy(depts);
+    const pM = indexBy(profiles);
+    const opM = indexBy(purposes);
+    const passM = indexBy(passes);
+
+    const enrichedSteps: Array<Record<string, unknown>> = txns.map((at) => ({
+      ...at,
+      approver_name: at.approver_id ? pM.get(String(at.approver_id))?.employee_name ?? null : null,
+    }));
+
+    const queue = passes
+      .filter((o) => o.approval_status === 'Pending Approval' || o.approval_status === 'In Review')
+      .map((o) => ({
+        ...o,
+        department_name: dM.get(String(o.requesting_department_id))?.name ?? null,
+        requested_by_name: pM.get(String(o.requested_by))?.employee_name ?? null,
+        purpose_name: opM.get(String(o.purpose_id))?.name ?? null,
+        total_qty: items
+          .filter((i) => String(i.outward_pass_id) === String(o.id))
+          .reduce((s, i) => s + Number(i.quantity_outward || 0), 0),
+        steps: enrichedSteps.filter((s) => s.module === 'outward_gate_passes' && String(s.record_id) === String(o.id)),
+      }));
+
+    const history = enrichedSteps
+      .filter((at) => at.decision !== 'Pending')
+      .sort((a, b) => String((b as Record<string, unknown>).decided_at || '').localeCompare(String((a as Record<string, unknown>).decided_at || '')))
+      .slice(0, 100)
+      .map((at) => ({
+        ...at,
+        pass_number: passM.get(String((at as Record<string, unknown>).record_id))?.pass_number ?? null,
+      }));
+
+    res.json({ queue, history });
+    return;
+  }
+
   const outwardPending = db
     .prepare(
       `SELECT ogp.*, d.name AS department_name, p.employee_name AS requested_by_name,
@@ -156,7 +287,7 @@ opsRouter.get('/approvals/queue', requirePermission('approvals', 'view'), (_req,
   res.json({ queue, history });
 });
 
-opsRouter.post('/approvals/decide', requirePermission('approvals', 'approve'), (req: AuthenticatedRequest, res) => {
+opsRouter.post('/approvals/decide', requirePermission('approvals', 'approve'), async (req: AuthenticatedRequest, res) => {
   const schema = z.object({
     module: z.enum(['outward_gate_passes']),
     record_id: z.string().min(1),
@@ -170,6 +301,138 @@ opsRouter.post('/approvals/decide', requirePermission('approvals', 'approve'), (
   }
   const d = parsed.data;
 
+  const supa = getSupabaseAdmin();
+  if (supa) {
+    const { data: pass } = await supa.from('outward_gate_passes').select('*').eq('id', d.record_id).maybeSingle();
+    if (!pass) {
+      res.status(404).json({ error: 'Outward request not found.' });
+      return;
+    }
+
+    if (String(pass.requested_by) === req.user!.id) {
+      res.status(403).json({
+        error: 'Compliance block: You cannot approve, reject, or authorize your own request.',
+      });
+      return;
+    }
+
+    const { data: pendingSteps } = await supa
+      .from('approval_transactions')
+      .select('*')
+      .eq('module', d.module)
+      .eq('record_id', d.record_id)
+      .eq('decision', 'Pending')
+      .order('step_sequence', { ascending: true });
+
+    if (!pendingSteps || pendingSteps.length === 0) {
+      res.status(400).json({ error: 'No pending approval steps remain for this request.' });
+      return;
+    }
+
+    const currentStep = pendingSteps[0];
+    const isSuperOrHospAdmin = req.user!.role_code === 'SUPER_ADMIN' || req.user!.role_code === 'HOSP_ADMIN';
+    if (!isSuperOrHospAdmin && String(currentStep.approver_role_name) !== req.user!.role_name) {
+      res.status(403).json({
+        error: `Current step requires '${currentStep.approver_role_name}' authorization.`,
+      });
+      return;
+    }
+
+    const { error: stepErr } = await supa
+      .from('approval_transactions')
+      .update({
+        decision: d.decision,
+        approver_id: req.user!.id,
+        remarks: d.remarks || null,
+        decided_at: nowIsoIst(),
+      })
+      .eq('id', currentStep.id);
+    if (stepErr) {
+      res.status(400).json({ error: stepErr.message });
+      return;
+    }
+
+    if (d.decision === 'Rejected' || d.decision === 'Sent Back') {
+      await supa
+        .from('outward_gate_passes')
+        .update({
+          approval_status: d.decision,
+          return_status: d.decision === 'Rejected' ? 'Rejected' : 'Approval Pending',
+          updated_at: nowIsoIst(),
+        })
+        .eq('id', d.record_id);
+
+      await supaCreateNotification(supa, {
+        recipientUserId: String(pass.requested_by),
+        type: 'Approval Alert',
+        title: `Outward Request ${d.decision}: ${pass.pass_number}`,
+        message: `${req.user!.employee_name} marked ${pass.pass_number} as ${d.decision}. ${d.remarks || ''}`,
+        module: 'outward',
+        recordId: d.record_id,
+      });
+    } else {
+      const remainingCount = pendingSteps.length - 1;
+      if (remainingCount === 0) {
+        const patch: Record<string, unknown> = {
+          approval_status: 'Approved',
+          approved_by: req.user!.id,
+          updated_at: nowIsoIst(),
+        };
+        const { error: uErr } = await supa
+          .from('outward_gate_passes')
+          .update({ ...patch, current_approval_step: Number(currentStep.step_sequence) })
+          .eq('id', d.record_id);
+        if (uErr && uErr.message.includes('current_approval_step')) {
+          await supa.from('outward_gate_passes').update(patch).eq('id', d.record_id);
+        }
+
+        await supaCreateNotification(supa, {
+          recipientRole: 'Security Gate Operator',
+          type: 'Approval Alert',
+          title: `Ready for Gate Dispatch: ${pass.pass_number}`,
+          message: `All approvals completed for ${pass.pass_number}. Ready for physical Security Gate verification.`,
+          module: 'security_gate',
+          recordId: d.record_id,
+        });
+      } else {
+        const nextStep = pendingSteps[1];
+        const patch: Record<string, unknown> = {
+          approval_status: 'In Review',
+          updated_at: nowIsoIst(),
+        };
+        const { error: uErr } = await supa
+          .from('outward_gate_passes')
+          .update({ ...patch, current_approval_step: Number(nextStep.step_sequence) })
+          .eq('id', d.record_id);
+        if (uErr && uErr.message.includes('current_approval_step')) {
+          await supa.from('outward_gate_passes').update(patch).eq('id', d.record_id);
+        }
+
+        await supaCreateNotification(supa, {
+          recipientRole: String(nextStep.approver_role_name),
+          type: 'Approval Alert',
+          title: `Next Approval Level: ${pass.pass_number}`,
+          message: `Step ${nextStep.step_sequence} (${nextStep.approver_role_name}) pending for ${pass.pass_number}.`,
+          module: 'approvals',
+          recordId: d.record_id,
+        });
+      }
+    }
+
+    await supaWriteAuditLog(supa, {
+      userId: req.user!.id,
+      username: req.user!.username,
+      action: `OUTWARD_${d.decision.toUpperCase().replace(' ', '_')}`,
+      module: 'Approval Management',
+      recordId: d.record_id,
+      newValue: { step: currentStep.step_sequence, role: currentStep.approver_role_name, remarks: d.remarks },
+      ipAddress: req.ip,
+    });
+
+    res.json({ message: `Request ${d.decision.toLowerCase()} successfully.` });
+    return;
+  }
+
   const pass = db.prepare('SELECT * FROM outward_gate_passes WHERE id = ?').get(d.record_id) as
     | Record<string, unknown>
     | undefined;
@@ -178,7 +441,6 @@ opsRouter.post('/approvals/decide', requirePermission('approvals', 'approve'), (
     return;
   }
 
-  // STRICT SELF-APPROVAL PREVENTION (§4.3 & §22)
   if (String(pass.requested_by) === req.user!.id) {
     res.status(403).json({
       error: 'Compliance block: You cannot approve, reject, or authorize your own request.',
@@ -200,8 +462,6 @@ opsRouter.post('/approvals/decide', requirePermission('approvals', 'approve'), (
   }
 
   const currentStep = pendingSteps[0];
-
-  // Role check (Super Admin and Hospital Admin can adjudicate any step; others match their role)
   const isSuperOrHospAdmin = req.user!.role_code === 'SUPER_ADMIN' || req.user!.role_code === 'HOSP_ADMIN';
   if (!isSuperOrHospAdmin && String(currentStep.approver_role_name) !== req.user!.role_name) {
     res.status(403).json({
@@ -291,7 +551,54 @@ opsRouter.post('/approvals/decide', requirePermission('approvals', 'approve'), (
 // ============================================================================
 // REPAIR & AMC MANAGEMENT (§11)
 // ============================================================================
-opsRouter.get('/repairs', requirePermission('repairs', 'view'), (_req, res) => {
+opsRouter.get('/repairs', requirePermission('repairs', 'view'), async (_req, res) => {
+  const supa = getSupabaseAdmin();
+  if (supa) {
+    const [repairsRaw, histRaw, assets, depts, profiles, vendors, repStats, outPasses, inPasses] = await Promise.all([
+      supaSelectAll<Record<string, unknown>>(supa, 'repair_requests', 'created_at', false),
+      supaSelectAll<Record<string, unknown>>(supa, 'repair_history', 'created_at', false),
+      supaSelectAll<Record<string, unknown>>(supa, 'assets'),
+      supaSelectAll<Record<string, unknown>>(supa, 'departments'),
+      supaSelectAll<Record<string, unknown>>(supa, 'profiles'),
+      supaSelectAll<Record<string, unknown>>(supa, 'vendors'),
+      supaSelectAll<Record<string, unknown>>(supa, 'repair_statuses'),
+      supaSelectAll<Record<string, unknown>>(supa, 'outward_gate_passes'),
+      supaSelectAll<Record<string, unknown>>(supa, 'inward_gate_passes'),
+    ]);
+
+    const aM = indexBy(assets);
+    const dM = indexBy(depts);
+    const pM = indexBy(profiles);
+    const vM = indexBy(vendors);
+    const rsM = indexBy(repStats);
+    const outM = indexBy(outPasses);
+    const inM = indexBy(inPasses);
+
+    const repairs = repairsRaw.map((r) => {
+      const a = aM.get(String(r.asset_id));
+      return {
+        ...r,
+        asset_code: a?.asset_code ?? null,
+        asset_name: a?.asset_name ?? null,
+        serial_number: a?.serial_number ?? null,
+        department_name: a?.current_department_id ? dM.get(String(a.current_department_id))?.name ?? null : null,
+        reported_by_name: pM.get(String(r.reported_by))?.employee_name ?? null,
+        vendor_name: r.vendor_id ? vM.get(String(r.vendor_id))?.name ?? null : null,
+        repair_status_name: r.repair_status_id ? rsM.get(String(r.repair_status_id))?.name ?? null : null,
+        outward_pass_number: r.outward_pass_id ? outM.get(String(r.outward_pass_id))?.pass_number ?? null : null,
+        inward_pass_number: r.inward_pass_id ? inM.get(String(r.inward_pass_id))?.pass_number ?? null : null,
+      };
+    });
+
+    const history = histRaw.map((rh) => ({
+      ...rh,
+      updated_by_name: rh.updated_by ? pM.get(String(rh.updated_by))?.employee_name ?? null : null,
+    }));
+
+    res.json({ repairs, history });
+    return;
+  }
+
   const repairs = db
     .prepare(
       `SELECT r.*, a.asset_code, a.asset_name, a.serial_number,
@@ -325,7 +632,7 @@ opsRouter.get('/repairs', requirePermission('repairs', 'view'), (_req, res) => {
   res.json({ repairs, history });
 });
 
-opsRouter.post('/repairs', requirePermission('repairs', 'create'), (req: AuthenticatedRequest, res) => {
+opsRouter.post('/repairs', requirePermission('repairs', 'create'), async (req: AuthenticatedRequest, res) => {
   const schema = z.object({
     asset_id: z.string().min(1),
     vendor_id: z.string().optional().nullable(),
@@ -341,6 +648,61 @@ opsRouter.post('/repairs', requirePermission('repairs', 'create'), (req: Authent
   }
   const d = parsed.data;
   const id = crypto.randomUUID();
+
+  const supa = getSupabaseAdmin();
+  if (supa) {
+    const repairNumber = await supaGenerateDocumentNumber(supa, 'REPAIR');
+    const [{ data: loggedRow }, { data: urepAssetRow }] = await Promise.all([
+      supa.from('repair_statuses').select('id').eq('code', 'LOGGED').maybeSingle(),
+      supa.from('asset_statuses').select('id').eq('code', 'UREP').maybeSingle(),
+    ]);
+    const loggedStatus = d.repair_status_id || loggedRow?.id || null;
+
+    const { error } = await supa.from('repair_requests').insert({
+      id,
+      repair_number: repairNumber,
+      asset_id: d.asset_id,
+      reported_by: req.user!.id,
+      vendor_id: d.vendor_id || null,
+      issue_description: d.issue_description,
+      quotation_number: d.quotation_number || null,
+      estimated_cost: d.estimated_cost,
+      repair_status_id: loggedStatus,
+      approval_status: 'Pending Approval',
+    });
+    if (error) {
+      res.status(500).json({ error: error.message });
+      return;
+    }
+
+    await supa.from('repair_history').insert({
+      id: crypto.randomUUID(),
+      repair_request_id: id,
+      status_name: 'Logged',
+      notes: d.issue_description,
+      updated_by: req.user!.id,
+    });
+
+    if (urepAssetRow?.id) {
+      await supa
+        .from('assets')
+        .update({ status_id: urepAssetRow.id, updated_at: nowIsoIst() })
+        .eq('id', d.asset_id);
+    }
+
+    await supaWriteAuditLog(supa, {
+      userId: req.user!.id,
+      username: req.user!.username,
+      action: 'REPAIR_REQUEST_CREATED',
+      module: 'Repair Management',
+      recordId: id,
+      newValue: { repair_number: repairNumber, asset_id: d.asset_id, estimated_cost: d.estimated_cost },
+      ipAddress: req.ip,
+    });
+    res.status(201).json({ id, repair_number: repairNumber });
+    return;
+  }
+
   const repairNumber = generateDocumentNumber('REPAIR');
   const loggedStatus =
     d.repair_status_id ||
@@ -401,8 +763,81 @@ opsRouter.post('/repairs', requirePermission('repairs', 'create'), (req: Authent
   res.status(201).json({ id, repair_number: repairNumber });
 });
 
-opsRouter.patch('/repairs/:id', requirePermission('repairs', 'edit'), (req: AuthenticatedRequest, res) => {
+opsRouter.patch('/repairs/:id', requirePermission('repairs', 'edit'), async (req: AuthenticatedRequest, res) => {
   const { id } = req.params;
+  const body = req.body as Record<string, unknown>;
+
+  const supa = getSupabaseAdmin();
+  if (supa) {
+    const { data: existing } = await supa.from('repair_requests').select('*').eq('id', id).maybeSingle();
+    if (!existing) {
+      res.status(404).json({ error: 'Repair request not found.' });
+      return;
+    }
+
+    if (body.approval_status === 'Approved' && String(existing.reported_by) === req.user!.id) {
+      res.status(403).json({ error: 'Self-approval of your own repair request is not permitted.' });
+      return;
+    }
+
+    const nextStatusId = body.repair_status_id ? String(body.repair_status_id) : existing.repair_status_id;
+    const statusRow = nextStatusId
+      ? (await supa.from('repair_statuses').select('code, name').eq('id', nextStatusId).maybeSingle()).data
+      : null;
+
+    const isCompleted = statusRow?.code === 'COMPLETED' || statusRow?.code === 'CLOSED';
+    const patch: Record<string, unknown> = { updated_at: nowIsoIst() };
+    if (body.vendor_id !== undefined) patch.vendor_id = body.vendor_id || null;
+    if (body.quotation_number !== undefined) patch.quotation_number = body.quotation_number || null;
+    if (body.estimated_cost !== undefined) patch.estimated_cost = Number(body.estimated_cost);
+    if (body.actual_cost !== undefined) patch.actual_cost = Number(body.actual_cost);
+    if (body.repair_status_id !== undefined) patch.repair_status_id = body.repair_status_id || null;
+    if (body.outward_pass_id !== undefined) patch.outward_pass_id = body.outward_pass_id || null;
+    if (body.inward_pass_id !== undefined) patch.inward_pass_id = body.inward_pass_id || null;
+    if (body.approval_status !== undefined) {
+      patch.approval_status = body.approval_status;
+      if (body.approval_status === 'Approved') patch.approved_by = req.user!.id;
+    }
+    if (isCompleted) patch.completed_at = nowIsoIst();
+
+    const { error } = await supa.from('repair_requests').update(patch).eq('id', id);
+    if (error) {
+      res.status(400).json({ error: error.message });
+      return;
+    }
+
+    if (isCompleted) {
+      const { data: activeStatus } = await supa.from('asset_statuses').select('id').eq('code', 'ACT').maybeSingle();
+      if (activeStatus) {
+        await supa
+          .from('assets')
+          .update({ status_id: activeStatus.id, updated_at: nowIsoIst() })
+          .eq('id', existing.asset_id);
+      }
+    }
+
+    await supa.from('repair_history').insert({
+      id: crypto.randomUUID(),
+      repair_request_id: id,
+      status_name: statusRow?.name || String(body.approval_status || 'Updated'),
+      notes: body.notes ? String(body.notes) : 'Repair record updated',
+      updated_by: req.user!.id,
+    });
+
+    await supaWriteAuditLog(supa, {
+      userId: req.user!.id,
+      username: req.user!.username,
+      action: 'REPAIR_UPDATED',
+      module: 'Repair Management',
+      recordId: id,
+      newValue: body,
+      ipAddress: req.ip,
+    });
+
+    res.json({ message: 'Repair record updated.' });
+    return;
+  }
+
   const existing = db.prepare('SELECT * FROM repair_requests WHERE id = ?').get(id) as
     | Record<string, unknown>
     | undefined;
@@ -411,7 +846,6 @@ opsRouter.patch('/repairs/:id', requirePermission('repairs', 'edit'), (req: Auth
     return;
   }
 
-  const body = req.body as Record<string, unknown>;
   if (body.approval_status === 'Approved' && String(existing.reported_by) === req.user!.id) {
     res.status(403).json({ error: 'Self-approval of your own repair request is not permitted.' });
     return;
@@ -496,7 +930,53 @@ opsRouter.patch('/repairs/:id', requirePermission('repairs', 'edit'), (req: Auth
 // ============================================================================
 // ASSET TRANSFERS (§12)
 // ============================================================================
-opsRouter.get('/transfers', requirePermission('transfers', 'view'), (_req, res) => {
+opsRouter.get('/transfers', requirePermission('transfers', 'view'), async (_req, res) => {
+  const supa = getSupabaseAdmin();
+  if (supa) {
+    const [transfersRaw, tItems, assets, depts, locs, reasons, profiles] = await Promise.all([
+      supaSelectAll<Record<string, unknown>>(supa, 'asset_transfers', 'created_at', false),
+      supaSelectAll<Record<string, unknown>>(supa, 'asset_transfer_items'),
+      supaSelectAll<Record<string, unknown>>(supa, 'assets'),
+      supaSelectAll<Record<string, unknown>>(supa, 'departments'),
+      supaSelectAll<Record<string, unknown>>(supa, 'locations'),
+      supaSelectAll<Record<string, unknown>>(supa, 'transfer_reasons'),
+      supaSelectAll<Record<string, unknown>>(supa, 'profiles'),
+    ]);
+
+    const aM = indexBy(assets);
+    const dM = indexBy(depts);
+    const lM = indexBy(locs);
+    const rM = indexBy(reasons);
+    const pM = indexBy(profiles);
+
+    const transfers = transfersRaw.map((t) => {
+      const items = tItems.filter((ti) => String(ti.transfer_id) === String(t.id));
+      const summary = items
+        .map((ti) => {
+          const a = aM.get(String(ti.asset_id));
+          return a ? `${a.asset_code} - ${a.asset_name}` : '';
+        })
+        .filter(Boolean)
+        .join('; ');
+
+      return {
+        ...t,
+        from_department_name: dM.get(String(t.from_department_id))?.name ?? null,
+        to_department_name: dM.get(String(t.to_department_id))?.name ?? null,
+        from_location_name: t.from_location_id ? lM.get(String(t.from_location_id))?.name ?? null : null,
+        to_location_name: t.to_location_id ? lM.get(String(t.to_location_id))?.name ?? null : null,
+        transfer_reason_name: rM.get(String(t.transfer_reason_id))?.name ?? null,
+        requested_by_name: pM.get(String(t.requested_by))?.employee_name ?? null,
+        approved_by_name: t.approved_by ? pM.get(String(t.approved_by))?.employee_name ?? null : null,
+        received_by_name: t.received_by ? pM.get(String(t.received_by))?.employee_name ?? null : null,
+        asset_summary: summary,
+      };
+    });
+
+    res.json({ transfers });
+    return;
+  }
+
   const transfers = db
     .prepare(
       `SELECT t.*,
@@ -527,7 +1007,7 @@ opsRouter.get('/transfers', requirePermission('transfers', 'view'), (_req, res) 
   res.json({ transfers });
 });
 
-opsRouter.post('/transfers', requirePermission('transfers', 'create'), (req: AuthenticatedRequest, res) => {
+opsRouter.post('/transfers', requirePermission('transfers', 'create'), async (req: AuthenticatedRequest, res) => {
   const schema = z.object({
     asset_ids: z.array(z.string().min(1)).min(1),
     to_department_id: z.string().min(1),
@@ -541,6 +1021,61 @@ opsRouter.post('/transfers', requirePermission('transfers', 'create'), (req: Aut
     return;
   }
   const d = parsed.data;
+  const transferId = crypto.randomUUID();
+
+  const supa = getSupabaseAdmin();
+  if (supa) {
+    const { data: firstAsset } = await supa
+      .from('assets')
+      .select('current_department_id, current_location_id')
+      .eq('id', d.asset_ids[0])
+      .maybeSingle();
+    if (!firstAsset) {
+      res.status(404).json({ error: 'Selected asset not found.' });
+      return;
+    }
+
+    const transferNumber = await supaGenerateDocumentNumber(supa, 'TRANSFER');
+    const { error } = await supa.from('asset_transfers').insert({
+      id: transferId,
+      transfer_number: transferNumber,
+      from_department_id: firstAsset.current_department_id,
+      to_department_id: d.to_department_id,
+      from_location_id: firstAsset.current_location_id,
+      to_location_id: d.to_location_id || null,
+      transfer_reason_id: d.transfer_reason_id,
+      requested_by: req.user!.id,
+      transfer_date: todayDateIst(),
+      status: 'Pending Approval',
+      remarks: d.remarks || null,
+    });
+    if (error) {
+      res.status(500).json({ error: error.message });
+      return;
+    }
+
+    await supa.from('asset_transfer_items').insert(
+      d.asset_ids.map((aid) => ({
+        id: crypto.randomUUID(),
+        transfer_id: transferId,
+        asset_id: aid,
+      }))
+    );
+
+    await supaWriteAuditLog(supa, {
+      userId: req.user!.id,
+      username: req.user!.username,
+      action: 'TRANSFER_REQUESTED',
+      module: 'Asset Transfer',
+      recordId: transferId,
+      newValue: { transfer_number: transferNumber, asset_ids: d.asset_ids, to_department_id: d.to_department_id },
+      ipAddress: req.ip,
+    });
+
+    res.status(201).json({ id: transferId, transfer_number: transferNumber });
+    return;
+  }
+
   const firstAsset = db
     .prepare('SELECT current_department_id, current_location_id FROM assets WHERE id = ?')
     .get(d.asset_ids[0]) as { current_department_id: string; current_location_id: string | null } | undefined;
@@ -549,7 +1084,6 @@ opsRouter.post('/transfers', requirePermission('transfers', 'create'), (req: Aut
     return;
   }
 
-  const transferId = crypto.randomUUID();
   const transferNumber = generateDocumentNumber('TRANSFER');
 
   db.exec('BEGIN');
@@ -596,7 +1130,40 @@ opsRouter.post('/transfers', requirePermission('transfers', 'create'), (req: Aut
   res.status(201).json({ id: transferId, transfer_number: transferNumber });
 });
 
-opsRouter.post('/transfers/:id/approve', requirePermission('transfers', 'approve'), (req: AuthenticatedRequest, res) => {
+opsRouter.post('/transfers/:id/approve', requirePermission('transfers', 'approve'), async (req: AuthenticatedRequest, res) => {
+  const supa = getSupabaseAdmin();
+  if (supa) {
+    const { data: transfer } = await supa.from('asset_transfers').select('*').eq('id', req.params.id).maybeSingle();
+    if (!transfer) {
+      res.status(404).json({ error: 'Transfer not found.' });
+      return;
+    }
+    if (String(transfer.requested_by) === req.user!.id) {
+      res.status(403).json({ error: 'Self-approval of your own transfer request is not allowed.' });
+      return;
+    }
+
+    await supa
+      .from('asset_transfers')
+      .update({
+        status: 'Approved - Pending Handover',
+        approved_by: req.user!.id,
+        handed_over_by: req.user!.id,
+      })
+      .eq('id', req.params.id);
+
+    await supaWriteAuditLog(supa, {
+      userId: req.user!.id,
+      username: req.user!.username,
+      action: 'TRANSFER_APPROVED',
+      module: 'Asset Transfer',
+      recordId: req.params.id,
+      ipAddress: req.ip,
+    });
+    res.json({ message: 'Transfer approved. Asset location updates upon receiving acknowledgement.' });
+    return;
+  }
+
   const transfer = db.prepare('SELECT * FROM asset_transfers WHERE id = ?').get(req.params.id) as
     | Record<string, unknown>
     | undefined;
@@ -623,7 +1190,56 @@ opsRouter.post('/transfers/:id/approve', requirePermission('transfers', 'approve
   res.json({ message: 'Transfer approved. Asset location updates upon receiving acknowledgement.' });
 });
 
-opsRouter.post('/transfers/:id/acknowledge', requirePermission('transfers', 'view'), (req: AuthenticatedRequest, res) => {
+opsRouter.post('/transfers/:id/acknowledge', requirePermission('transfers', 'view'), async (req: AuthenticatedRequest, res) => {
+  const supa = getSupabaseAdmin();
+  if (supa) {
+    const { data: transfer } = await supa.from('asset_transfers').select('*').eq('id', req.params.id).maybeSingle();
+    if (!transfer) {
+      res.status(404).json({ error: 'Transfer not found.' });
+      return;
+    }
+    if (transfer.status !== 'Approved - Pending Handover') {
+      res.status(400).json({ error: 'Transfer must be approved before acknowledgement.' });
+      return;
+    }
+
+    const { data: items } = await supa
+      .from('asset_transfer_items')
+      .select('asset_id')
+      .eq('transfer_id', req.params.id);
+
+    await supa
+      .from('asset_transfers')
+      .update({
+        status: 'Completed & Acknowledged',
+        acknowledged: true,
+        acknowledged_at: nowIsoIst(),
+        received_by: req.user!.id,
+      })
+      .eq('id', req.params.id);
+
+    for (const it of items || []) {
+      const patch: Record<string, unknown> = {
+        current_department_id: String(transfer.to_department_id),
+        updated_at: nowIsoIst(),
+      };
+      if (transfer.to_location_id) patch.current_location_id = String(transfer.to_location_id);
+      await supa.from('assets').update(patch).eq('id', it.asset_id);
+    }
+
+    await supaWriteAuditLog(supa, {
+      userId: req.user!.id,
+      username: req.user!.username,
+      action: 'TRANSFER_ACKNOWLEDGED',
+      module: 'Asset Transfer',
+      recordId: req.params.id,
+      newValue: { to_department_id: transfer.to_department_id, asset_count: (items || []).length },
+      ipAddress: req.ip,
+    });
+    res.json({ message: 'Transfer acknowledged and asset locations updated.' });
+    return;
+  }
+
   const transfer = db.prepare('SELECT * FROM asset_transfers WHERE id = ?').get(req.params.id) as
     | Record<string, unknown>
     | undefined;
@@ -646,7 +1262,6 @@ opsRouter.post('/transfers/:id/acknowledge', requirePermission('transfers', 'vie
       "UPDATE asset_transfers SET status = 'Completed & Acknowledged', acknowledged = 1, acknowledged_at = ?, received_by = ? WHERE id = ?"
     ).run(nowIsoIst(), req.user!.id, req.params.id);
 
-    // Update asset's department & location ONLY after acknowledgement (§12)
     for (const it of items) {
       db.prepare(
         'UPDATE assets SET current_department_id = ?, current_location_id = COALESCE(?, current_location_id), updated_at = ? WHERE id = ?'
@@ -680,9 +1295,173 @@ opsRouter.post('/transfers/:id/acknowledge', requirePermission('transfers', 'vie
 // ============================================================================
 // MANAGEMENT DASHBOARD (§14)
 // ============================================================================
-opsRouter.get('/dashboard/summary', requirePermission('dashboard', 'view'), (_req, res) => {
+opsRouter.get('/dashboard/summary', requirePermission('dashboard', 'view'), async (_req, res) => {
   const today = todayDateIst();
   const monthStart = today.slice(0, 7) + '-01';
+
+  const supa = getSupabaseAdmin();
+  if (supa) {
+    const [
+      assets,
+      assetTypes,
+      assetStatuses,
+      depts,
+      cats,
+      outPasses,
+      outItems,
+      inPasses,
+      inItems,
+      vendors,
+      repairs,
+      repStatuses,
+    ] = await Promise.all([
+      supaSelectAll<Record<string, unknown>>(supa, 'assets'),
+      supaSelectAll<Record<string, unknown>>(supa, 'asset_types'),
+      supaSelectAll<Record<string, unknown>>(supa, 'asset_statuses'),
+      supaSelectAll<Record<string, unknown>>(supa, 'departments'),
+      supaSelectAll<Record<string, unknown>>(supa, 'asset_categories'),
+      supaSelectAll<Record<string, unknown>>(supa, 'outward_gate_passes'),
+      supaSelectAll<Record<string, unknown>>(supa, 'outward_gate_pass_items'),
+      supaSelectAll<Record<string, unknown>>(supa, 'inward_gate_passes'),
+      supaSelectAll<Record<string, unknown>>(supa, 'inward_gate_pass_items'),
+      supaSelectAll<Record<string, unknown>>(supa, 'vendors'),
+      supaSelectAll<Record<string, unknown>>(supa, 'repair_requests'),
+      supaSelectAll<Record<string, unknown>>(supa, 'repair_statuses'),
+    ]);
+
+    const typeCodeById = new Map(assetTypes.map((t) => [String(t.id), String(t.code)]));
+    const statCodeById = new Map(assetStatuses.map((s) => [String(s.id), String(s.code)]));
+    const passById = indexBy(outPasses);
+    const inPassById = indexBy(inPasses);
+    const vendorById = indexBy(vendors);
+
+    const totalAssets = assets.length;
+    const fixedAssets = assets.filter((a) => typeCodeById.get(String(a.asset_type_id)) === 'FIXED').length;
+    const tangibleAssets = assets.filter((a) => typeCodeById.get(String(a.asset_type_id)) === 'TANGIBLE').length;
+    const intangibleAssets = assets.filter((a) => typeCodeById.get(String(a.asset_type_id)) === 'INTANGIBLE').length;
+
+    const totalInward = inItems.reduce((s, ii) => s + Number(ii.quantity_accepted || 0), 0);
+
+    const dispatchedItems = outItems.filter(
+      (oi) => passById.get(String(oi.outward_pass_id))?.approval_status === 'Approved & Dispatched'
+    );
+    const totalOutward = dispatchedItems.reduce((s, oi) => s + Number(oi.quantity_outward || 0), 0);
+    const pendingReturnQty = dispatchedItems.reduce(
+      (s, oi) => s + Math.max(0, Number(oi.quantity_outward || 0) - Number(oi.quantity_returned || 0)),
+      0
+    );
+    const overdueReturnQty = dispatchedItems.reduce((s, oi) => {
+      const p = passById.get(String(oi.outward_pass_id));
+      const pend = Number(oi.quantity_outward || 0) - Number(oi.quantity_returned || 0);
+      if (p?.expected_return_date && String(p.expected_return_date) < today && pend > 0) {
+        return s + pend;
+      }
+      return s;
+    }, 0);
+
+    const assetsOutside = assets.filter((a) => statCodeById.get(String(a.status_id)) === 'OUT').length;
+    const assetsUnderRepair = assets.filter((a) => statCodeById.get(String(a.status_id)) === 'UREP').length;
+    const pendingApprovals = outPasses.filter(
+      (p) => p.approval_status === 'Pending Approval' || p.approval_status === 'In Review'
+    ).length;
+    const monthlyMovements =
+      outPasses.filter((p) => String(p.outward_date || '') >= monthStart).length +
+      inPasses.filter((p) => String(p.inward_date || '') >= monthStart).length;
+    const totalRepairExpenses = repairs.reduce(
+      (s, r) => s + (Number(r.actual_cost || 0) > 0 ? Number(r.actual_cost) : Number(r.estimated_cost || 0)),
+      0
+    );
+
+    const deptDistribution = depts
+      .filter((d) => d.is_active !== false)
+      .map((d) => {
+        const dAssets = assets.filter((a) => String(a.current_department_id) === String(d.id));
+        return {
+          name: d.name,
+          assets: dAssets.length,
+          value: dAssets.reduce((s, a) => s + Number(a.purchase_cost || 0), 0),
+        };
+      })
+      .sort((a, b) => b.assets - a.assets);
+
+    const categoryDistribution = cats
+      .filter((c) => c.is_active !== false)
+      .map((c) => ({
+        name: c.name,
+        count: assets.filter((a) => String(a.category_id) === String(c.id)).length,
+      }))
+      .filter((c) => c.count > 0)
+      .sort((a, b) => b.count - a.count);
+
+    const vOutMap = new Map<string, number>();
+    for (const oi of dispatchedItems) {
+      const p = passById.get(String(oi.outward_pass_id));
+      const vName = p?.vendor_id
+        ? String(vendorById.get(String(p.vendor_id))?.name || p.destination_name)
+        : String(p?.destination_name || 'Vendor');
+      const pend = Math.max(0, Number(oi.quantity_outward || 0) - Number(oi.quantity_returned || 0));
+      vOutMap.set(vName, (vOutMap.get(vName) || 0) + pend);
+    }
+    const vendorOutstanding = Array.from(vOutMap.entries())
+      .filter(([, q]) => q > 0)
+      .map(([name, pending_qty]) => ({ name, pending_qty }));
+
+    const repairStatusChart = repStatuses
+      .map((rs) => ({
+        name: rs.name,
+        count: repairs.filter((r) => String(r.repair_status_id) === String(rs.id)).length,
+      }))
+      .filter((rs) => rs.count > 0);
+
+    const mOutMap = new Map<string, number>();
+    for (const oi of outItems) {
+      const p = passById.get(String(oi.outward_pass_id));
+      if (!p?.outward_date) continue;
+      const m = String(p.outward_date).slice(0, 7);
+      mOutMap.set(m, (mOutMap.get(m) || 0) + Number(oi.quantity_outward || 0));
+    }
+    const mInMap = new Map<string, number>();
+    for (const ii of inItems) {
+      const p = inPassById.get(String(ii.inward_pass_id));
+      if (!p?.inward_date) continue;
+      const m = String(p.inward_date).slice(0, 7);
+      mInMap.set(m, (mInMap.get(m) || 0) + Number(ii.quantity_accepted || 0));
+    }
+    const monthSet = new Set([...mOutMap.keys(), ...mInMap.keys()]);
+    const monthlyMovementChart = Array.from(monthSet)
+      .sort()
+      .map((m) => ({
+        month: m,
+        outward: mOutMap.get(m) || 0,
+        inward: mInMap.get(m) || 0,
+      }));
+
+    res.json({
+      kpis: {
+        totalAssets,
+        fixedAssets,
+        tangibleAssets,
+        intangibleAssets,
+        totalInward,
+        totalOutward,
+        assetsOutside,
+        pendingReturnQty,
+        overdueReturnQty,
+        assetsUnderRepair,
+        pendingApprovals,
+        monthlyMovements,
+        totalRepairExpenses,
+      },
+      charts: {
+        monthlyMovementChart,
+        deptDistribution,
+        categoryDistribution,
+        vendorOutstanding,
+        repairStatusChart,
+      },
+    });
+    return;
+  }
 
   const totalAssets = (db.prepare('SELECT COUNT(*) as c FROM assets').get() as { c: number }).c;
   const fixedAssets = (
@@ -796,7 +1575,6 @@ opsRouter.get('/dashboard/summary', requirePermission('dashboard', 'view'), (_re
     )
     .all();
 
-  // Monthly Inward vs Outward (derived from actual pass dates)
   const monthlyOut = db
     .prepare(
       `SELECT substr(ogp.outward_date, 1, 7) AS month, COALESCE(SUM(oi.quantity_outward), 0) AS outward
@@ -853,12 +1631,377 @@ opsRouter.get('/dashboard/summary', requirePermission('dashboard', 'view'), (_re
 // ============================================================================
 // 26 COMPREHENSIVE REPORTS (§15)
 // ============================================================================
-opsRouter.get('/reports/:reportKey', requirePermission('reports', 'view'), (req, res) => {
+opsRouter.get('/reports/:reportKey', requirePermission('reports', 'view'), async (req, res) => {
   const { reportKey } = req.params;
   const { fromDate = '', toDate = '', departmentId = '', vendorId = '', categoryId = '', status = '' } =
     req.query as Record<string, string>;
 
   const today = todayDateIst();
+  const supa = getSupabaseAdmin();
+
+  if (supa) {
+    let rows: unknown[] = [];
+
+    switch (reportKey) {
+      case 'complete-asset-register':
+      case 'department-asset-register':
+      case 'category-asset-register':
+      case 'damaged-assets':
+      case 'lost-scrapped-assets':
+      case 'amc-warranty-expiry': {
+        const [assets, cats, types, depts, locs, vendors, conds, stats] = await Promise.all([
+          supaSelectAll<Record<string, unknown>>(supa, 'assets'),
+          supaSelectAll<Record<string, unknown>>(supa, 'asset_categories'),
+          supaSelectAll<Record<string, unknown>>(supa, 'asset_types'),
+          supaSelectAll<Record<string, unknown>>(supa, 'departments'),
+          supaSelectAll<Record<string, unknown>>(supa, 'locations'),
+          supaSelectAll<Record<string, unknown>>(supa, 'vendors'),
+          supaSelectAll<Record<string, unknown>>(supa, 'asset_conditions'),
+          supaSelectAll<Record<string, unknown>>(supa, 'asset_statuses'),
+        ]);
+        const cM = indexBy(cats);
+        const tM = indexBy(types);
+        const dM = indexBy(depts);
+        const lM = indexBy(locs);
+        const vM = indexBy(vendors);
+        const condM = indexBy(conds);
+        const statM = indexBy(stats);
+
+        rows = assets
+          .filter((a) => {
+            if (departmentId && String(a.current_department_id) !== departmentId) return false;
+            if (vendorId && String(a.vendor_id) !== vendorId) return false;
+            if (categoryId && String(a.category_id) !== categoryId) return false;
+            const cCode = String(condM.get(String(a.condition_id))?.code || '');
+            const sCode = String(statM.get(String(a.status_id))?.code || '');
+            if (reportKey === 'damaged-assets' && !['DMG', 'NFN'].includes(cCode)) return false;
+            if (reportKey === 'lost-scrapped-assets' && !['LOST', 'SCR', 'DSP'].includes(sCode)) return false;
+            if (reportKey === 'amc-warranty-expiry' && !a.warranty_end_date && !a.amc_end_date) return false;
+            return true;
+          })
+          .map((a) => ({
+            asset_code: a.asset_code,
+            asset_name: a.asset_name,
+            category: cM.get(String(a.category_id))?.name ?? null,
+            asset_type: tM.get(String(a.asset_type_id))?.name ?? null,
+            department: dM.get(String(a.current_department_id))?.name ?? null,
+            location: a.current_location_id ? lM.get(String(a.current_location_id))?.name ?? null : null,
+            vendor: a.vendor_id ? vM.get(String(a.vendor_id))?.name ?? null : null,
+            serial_number: a.serial_number,
+            quantity: a.quantity,
+            purchase_date: a.purchase_date,
+            purchase_cost: a.purchase_cost,
+            warranty_end_date: a.warranty_end_date,
+            amc_end_date: a.amc_end_date,
+            condition: condM.get(String(a.condition_id))?.name ?? null,
+            status: statM.get(String(a.status_id))?.name ?? null,
+          }));
+        break;
+      }
+
+      case 'inward-register':
+      case 'monthly-summary': {
+        const [inPasses, inItems, inTypes, vendors, depts, outPasses, profiles] = await Promise.all([
+          supaSelectAll<Record<string, unknown>>(supa, 'inward_gate_passes', 'inward_date', false),
+          supaSelectAll<Record<string, unknown>>(supa, 'inward_gate_pass_items'),
+          supaSelectAll<Record<string, unknown>>(supa, 'inward_types'),
+          supaSelectAll<Record<string, unknown>>(supa, 'vendors'),
+          supaSelectAll<Record<string, unknown>>(supa, 'departments'),
+          supaSelectAll<Record<string, unknown>>(supa, 'outward_gate_passes'),
+          supaSelectAll<Record<string, unknown>>(supa, 'profiles'),
+        ]);
+        const pM = indexBy(inPasses);
+        const itM = indexBy(inTypes);
+        const vM = indexBy(vendors);
+        const dM = indexBy(depts);
+        const outM = indexBy(outPasses);
+        const profM = indexBy(profiles);
+
+        rows = inItems
+          .map((ii) => {
+            const igp = pM.get(String(ii.inward_pass_id));
+            if (!igp) return null;
+            if (fromDate && String(igp.inward_date) < fromDate) return null;
+            if (toDate && String(igp.inward_date) > toDate) return null;
+            if (departmentId && String(igp.receiving_department_id) !== departmentId) return null;
+            if (vendorId && String(igp.vendor_id) !== vendorId) return null;
+            return {
+              pass_number: igp.pass_number,
+              inward_date: igp.inward_date,
+              inward_type: itM.get(String(igp.inward_type_id))?.name ?? null,
+              vendor: igp.vendor_id ? vM.get(String(igp.vendor_id))?.name ?? null : null,
+              department: dM.get(String(igp.receiving_department_id))?.name ?? null,
+              ref_outward_pass: igp.reference_outward_pass_id
+                ? outM.get(String(igp.reference_outward_pass_id))?.pass_number ?? null
+                : null,
+              asset_name: ii.asset_name,
+              quantity_received: ii.quantity_received,
+              quantity_accepted: ii.quantity_accepted,
+              quantity_rejected: ii.quantity_rejected,
+              condition_on_return: ii.condition_on_return,
+              received_by: profM.get(String(igp.received_by))?.employee_name ?? null,
+            };
+          })
+          .filter(Boolean);
+        break;
+      }
+
+      case 'outward-register':
+      case 'pending-return':
+      case 'partial-return':
+      case 'overdue-assets':
+      case 'vendor-outstanding':
+      case 'security-gate-movement':
+      case 'approval-pending':
+      case 'rejected-transactions': {
+        const [outPasses, outItems, depts, vendors, purposes, profiles] = await Promise.all([
+          supaSelectAll<Record<string, unknown>>(supa, 'outward_gate_passes', 'outward_date', false),
+          supaSelectAll<Record<string, unknown>>(supa, 'outward_gate_pass_items'),
+          supaSelectAll<Record<string, unknown>>(supa, 'departments'),
+          supaSelectAll<Record<string, unknown>>(supa, 'vendors'),
+          supaSelectAll<Record<string, unknown>>(supa, 'outward_purposes'),
+          supaSelectAll<Record<string, unknown>>(supa, 'profiles'),
+        ]);
+        const pM = indexBy(outPasses);
+        const dM = indexBy(depts);
+        const vM = indexBy(vendors);
+        const opM = indexBy(purposes);
+        const profM = indexBy(profiles);
+
+        rows = outItems
+          .map((oi) => {
+            const ogp = pM.get(String(oi.outward_pass_id));
+            if (!ogp) return null;
+            if (fromDate && String(ogp.outward_date) < fromDate) return null;
+            if (toDate && String(ogp.outward_date) > toDate) return null;
+            if (departmentId && String(ogp.requesting_department_id) !== departmentId) return null;
+            if (vendorId && String(ogp.vendor_id) !== vendorId) return null;
+            if (status && String(ogp.return_status) !== status) return null;
+
+            const qOut = Number(oi.quantity_outward || 0);
+            const qRet = Number(oi.quantity_returned || 0);
+            const pend = qOut - qRet;
+
+            if ((reportKey === 'pending-return' || reportKey === 'vendor-outstanding') && !(ogp.approval_status === 'Approved & Dispatched' && pend > 0)) return null;
+            if (reportKey === 'partial-return' && !(qRet > 0 && pend > 0)) return null;
+            if (reportKey === 'overdue-assets' && !(ogp.approval_status === 'Approved & Dispatched' && ogp.expected_return_date && String(ogp.expected_return_date) < today && pend > 0)) return null;
+            if (reportKey === 'security-gate-movement' && !ogp.security_verified_at) return null;
+            if (reportKey === 'approval-pending' && !['Pending Approval', 'In Review'].includes(String(ogp.approval_status))) return null;
+            if (reportKey === 'rejected-transactions' && ogp.approval_status !== 'Rejected') return null;
+
+            return {
+              pass_number: ogp.pass_number,
+              outward_date: ogp.outward_date,
+              expected_return_date: ogp.expected_return_date,
+              department: dM.get(String(ogp.requesting_department_id))?.name ?? null,
+              vendor_destination: ogp.vendor_id
+                ? vM.get(String(ogp.vendor_id))?.name ?? ogp.destination_name
+                : ogp.destination_name,
+              purpose: opM.get(String(ogp.purpose_id))?.name ?? null,
+              asset_name: oi.asset_name,
+              serial_number: oi.serial_number,
+              quantity_outward: qOut,
+              quantity_returned: qRet,
+              pending_return: pend,
+              approval_status: ogp.approval_status,
+              return_status: ogp.return_status,
+              vehicle_number: ogp.vehicle_number,
+              security_verified_by: ogp.security_verified_by
+                ? profM.get(String(ogp.security_verified_by))?.employee_name ?? null
+                : null,
+            };
+          })
+          .filter(Boolean);
+        break;
+      }
+
+      case 'repair-history':
+      case 'repair-cost-analysis': {
+        const [repairs, assets, depts, vendors, repStats] = await Promise.all([
+          supaSelectAll<Record<string, unknown>>(supa, 'repair_requests', 'created_at', false),
+          supaSelectAll<Record<string, unknown>>(supa, 'assets'),
+          supaSelectAll<Record<string, unknown>>(supa, 'departments'),
+          supaSelectAll<Record<string, unknown>>(supa, 'vendors'),
+          supaSelectAll<Record<string, unknown>>(supa, 'repair_statuses'),
+        ]);
+        const aM = indexBy(assets);
+        const dM = indexBy(depts);
+        const vM = indexBy(vendors);
+        const rsM = indexBy(repStats);
+        rows = repairs.map((r) => {
+          const a = aM.get(String(r.asset_id));
+          return {
+            repair_number: r.repair_number,
+            asset_code: a?.asset_code ?? null,
+            asset_name: a?.asset_name ?? null,
+            department: a?.current_department_id ? dM.get(String(a.current_department_id))?.name ?? null : null,
+            vendor: r.vendor_id ? vM.get(String(r.vendor_id))?.name ?? null : null,
+            repair_status: r.repair_status_id ? rsM.get(String(r.repair_status_id))?.name ?? null : null,
+            quotation_number: r.quotation_number,
+            estimated_cost: r.estimated_cost,
+            actual_cost: r.actual_cost,
+            approval_status: r.approval_status,
+            created_at: r.created_at,
+          };
+        });
+        break;
+      }
+
+      case 'department-custody': {
+        const [custs, assets, depts, emps, locs] = await Promise.all([
+          supaSelectAll<Record<string, unknown>>(supa, 'asset_custody', 'assignment_date', false),
+          supaSelectAll<Record<string, unknown>>(supa, 'assets'),
+          supaSelectAll<Record<string, unknown>>(supa, 'departments'),
+          supaSelectAll<Record<string, unknown>>(supa, 'employees'),
+          supaSelectAll<Record<string, unknown>>(supa, 'locations'),
+        ]);
+        const aM = indexBy(assets);
+        const dM = indexBy(depts);
+        const eM = indexBy(emps);
+        const lM = indexBy(locs);
+        rows = custs.map((c) => {
+          const a = aM.get(String(c.asset_id));
+          return {
+            asset_code: a?.asset_code ?? null,
+            asset_name: a?.asset_name ?? null,
+            department: dM.get(String(c.department_id))?.name ?? null,
+            custodian_name: eM.get(String(c.employee_id))?.name ?? null,
+            location: c.location_id ? lM.get(String(c.location_id))?.name ?? null : null,
+            assignment_date: c.assignment_date,
+            handover_date: c.handover_date,
+            acknowledged: c.acknowledged,
+            is_current: c.is_current,
+          };
+        });
+        break;
+      }
+
+      case 'asset-transfer': {
+        const [trfs, depts, reasons, profiles] = await Promise.all([
+          supaSelectAll<Record<string, unknown>>(supa, 'asset_transfers', 'transfer_date', false),
+          supaSelectAll<Record<string, unknown>>(supa, 'departments'),
+          supaSelectAll<Record<string, unknown>>(supa, 'transfer_reasons'),
+          supaSelectAll<Record<string, unknown>>(supa, 'profiles'),
+        ]);
+        const dM = indexBy(depts);
+        const rM = indexBy(reasons);
+        const pM = indexBy(profiles);
+        rows = trfs.map((t) => ({
+          transfer_number: t.transfer_number,
+          transfer_date: t.transfer_date,
+          from_department: dM.get(String(t.from_department_id))?.name ?? null,
+          to_department: dM.get(String(t.to_department_id))?.name ?? null,
+          reason: rM.get(String(t.transfer_reason_id))?.name ?? null,
+          status: t.status,
+          acknowledged: t.acknowledged,
+          requested_by: pM.get(String(t.requested_by))?.employee_name ?? null,
+        }));
+        break;
+      }
+
+      case 'asset-movement-history':
+      case 'asset-utilization': {
+        const [assets, depts, stats, outItems, repairs, trfItems] = await Promise.all([
+          supaSelectAll<Record<string, unknown>>(supa, 'assets', 'asset_code', true),
+          supaSelectAll<Record<string, unknown>>(supa, 'departments'),
+          supaSelectAll<Record<string, unknown>>(supa, 'asset_statuses'),
+          supaSelectAll<Record<string, unknown>>(supa, 'outward_gate_pass_items'),
+          supaSelectAll<Record<string, unknown>>(supa, 'repair_requests'),
+          supaSelectAll<Record<string, unknown>>(supa, 'asset_transfer_items'),
+        ]);
+        const dM = indexBy(depts);
+        const sM = indexBy(stats);
+        rows = assets.map((a) => ({
+          asset_code: a.asset_code,
+          asset_name: a.asset_name,
+          current_department: dM.get(String(a.current_department_id))?.name ?? null,
+          current_status: sM.get(String(a.status_id))?.name ?? null,
+          outward_trips: outItems.filter((oi) => String(oi.asset_id) === String(a.id)).length,
+          repair_count: repairs.filter((r) => String(r.asset_id) === String(a.id)).length,
+          transfer_count: trfItems.filter((ti) => String(ti.asset_id) === String(a.id)).length,
+        }));
+        break;
+      }
+
+      case 'vendor-performance': {
+        const [vendors, assets, outPasses, outItems, repairs] = await Promise.all([
+          supaSelectAll<Record<string, unknown>>(supa, 'vendors', 'name', true),
+          supaSelectAll<Record<string, unknown>>(supa, 'assets'),
+          supaSelectAll<Record<string, unknown>>(supa, 'outward_gate_passes'),
+          supaSelectAll<Record<string, unknown>>(supa, 'outward_gate_pass_items'),
+          supaSelectAll<Record<string, unknown>>(supa, 'repair_requests'),
+        ]);
+        const passM = indexBy(outPasses);
+        rows = vendors.map((v) => ({
+          code: v.code,
+          vendor_name: v.name,
+          vendor_type: v.vendor_type,
+          city: v.city,
+          assets_supplied: assets.filter((a) => String(a.vendor_id) === String(v.id)).length,
+          outward_dispatches: outPasses.filter((o) => String(o.vendor_id) === String(v.id)).length,
+          pending_returns: outItems
+            .filter((oi) => {
+              const p = passM.get(String(oi.outward_pass_id));
+              return p && String(p.vendor_id) === String(v.id) && p.approval_status === 'Approved & Dispatched';
+            })
+            .reduce((s, oi) => s + Math.max(0, Number(oi.quantity_outward || 0) - Number(oi.quantity_returned || 0)), 0),
+          repair_tickets: repairs.filter((r) => String(r.vendor_id) === String(v.id)).length,
+        }));
+        break;
+      }
+
+      case 'user-activity-audit': {
+        const { data } = await supa
+          .from('audit_logs')
+          .select('created_at, username, action, module, record_id, ip_address')
+          .order('created_at', { ascending: false })
+          .limit(300);
+        rows = data || [];
+        break;
+      }
+
+      case 'master-modification-history': {
+        const { data } = await supa
+          .from('master_change_logs')
+          .select('created_at, master_table, action, changed_by_username, record_id')
+          .order('created_at', { ascending: false })
+          .limit(300);
+        rows = data || [];
+        break;
+      }
+
+      case 'asset-verification': {
+        const [assets, depts, locs, conds, stats] = await Promise.all([
+          supaSelectAll<Record<string, unknown>>(supa, 'assets', 'asset_code', true),
+          supaSelectAll<Record<string, unknown>>(supa, 'departments'),
+          supaSelectAll<Record<string, unknown>>(supa, 'locations'),
+          supaSelectAll<Record<string, unknown>>(supa, 'asset_conditions'),
+          supaSelectAll<Record<string, unknown>>(supa, 'asset_statuses'),
+        ]);
+        const dM = indexBy(depts);
+        const lM = indexBy(locs);
+        const cM = indexBy(conds);
+        const sM = indexBy(stats);
+        rows = assets.map((a) => ({
+          asset_code: a.asset_code,
+          asset_name: a.asset_name,
+          department: dM.get(String(a.current_department_id))?.name ?? null,
+          location: a.current_location_id ? lM.get(String(a.current_location_id))?.name ?? null : null,
+          condition: cM.get(String(a.condition_id))?.name ?? null,
+          status: sM.get(String(a.status_id))?.name ?? null,
+          last_checked: a.updated_at,
+        }));
+        break;
+      }
+
+      default:
+        rows = [];
+    }
+
+    res.json({ reportKey, rows });
+    return;
+  }
+
   let rows: unknown[] = [];
 
   switch (reportKey) {
@@ -1106,8 +2249,22 @@ opsRouter.get('/reports/:reportKey', requirePermission('reports', 'view'), (req,
   res.json({ reportKey, rows });
 });
 
-opsRouter.post('/reports/export-audit', (req: AuthenticatedRequest, res) => {
+opsRouter.post('/reports/export-audit', async (req: AuthenticatedRequest, res) => {
   const { reportKey, format } = (req.body || {}) as { reportKey?: string; format?: string };
+  const supa = getSupabaseAdmin();
+  if (supa) {
+    await supaWriteAuditLog(supa, {
+      userId: req.user!.id,
+      username: req.user!.username,
+      action: 'REPORT_EXPORTED',
+      module: 'Reports',
+      newValue: { report: reportKey, format },
+      ipAddress: req.ip,
+    });
+    res.json({ logged: true });
+    return;
+  }
+
   writeAuditLog({
     userId: req.user!.id,
     username: req.user!.username,
@@ -1122,7 +2279,24 @@ opsRouter.post('/reports/export-audit', (req: AuthenticatedRequest, res) => {
 // ============================================================================
 // NOTIFICATIONS, AUDIT TRAIL & SYSTEM SETTINGS (§19, §20, §23)
 // ============================================================================
-opsRouter.get('/notifications', (req: AuthenticatedRequest, res) => {
+opsRouter.get('/notifications', async (req: AuthenticatedRequest, res) => {
+  const supa = getSupabaseAdmin();
+  if (supa) {
+    const { data } = await supa
+      .from('notifications')
+      .select('*')
+      .order('created_at', { ascending: false })
+      .limit(100);
+    const filtered = (data || []).filter(
+      (n) =>
+        req.user!.role_name === 'Super Administrator' ||
+        n.recipient_user_id === req.user!.id ||
+        n.recipient_role === req.user!.role_name
+    );
+    res.json({ notifications: filtered });
+    return;
+  }
+
   const rows = db
     .prepare(
       `SELECT * FROM notifications
@@ -1133,22 +2307,65 @@ opsRouter.get('/notifications', (req: AuthenticatedRequest, res) => {
   res.json({ notifications: rows });
 });
 
-opsRouter.patch('/notifications/:id/read', (req, res) => {
+opsRouter.patch('/notifications/:id/read', async (req, res) => {
+  const supa = getSupabaseAdmin();
+  if (supa) {
+    await supa.from('notifications').update({ is_read: true }).eq('id', req.params.id);
+    res.json({ ok: true });
+    return;
+  }
   db.prepare('UPDATE notifications SET is_read = 1 WHERE id = ?').run(req.params.id);
   res.json({ ok: true });
 });
 
-opsRouter.post('/notifications/read-all', (_req, res) => {
+opsRouter.post('/notifications/read-all', async (req: AuthenticatedRequest, res) => {
+  const supa = getSupabaseAdmin();
+  if (supa) {
+    if (req.user!.role_name === 'Super Administrator') {
+      await supa.from('notifications').update({ is_read: true }).neq('is_read', true);
+    } else {
+      await supa
+        .from('notifications')
+        .update({ is_read: true })
+        .or(`recipient_user_id.eq.${req.user!.id},recipient_role.eq.${req.user!.role_name}`);
+    }
+    res.json({ ok: true });
+    return;
+  }
   db.prepare('UPDATE notifications SET is_read = 1').run();
   res.json({ ok: true });
 });
 
-opsRouter.get('/audit-logs', requirePermission('audit_trail', 'view'), (_req, res) => {
+opsRouter.get('/audit-logs', requirePermission('audit_trail', 'view'), async (_req, res) => {
+  const supa = getSupabaseAdmin();
+  if (supa) {
+    const { data } = await supa
+      .from('audit_logs')
+      .select('*')
+      .order('created_at', { ascending: false })
+      .limit(400);
+    res.json({ logs: data || [] });
+    return;
+  }
+
   const logs = db.prepare('SELECT * FROM audit_logs ORDER BY created_at DESC LIMIT 400').all();
   res.json({ logs });
 });
 
-opsRouter.get('/settings', (_req, res) => {
+opsRouter.get('/settings', async (_req, res) => {
+  const supa = getSupabaseAdmin();
+  if (supa) {
+    const rows = await supaSelectAll<{
+      setting_key: string;
+      setting_value: string;
+      description: string | null;
+    }>(supa, 'system_settings', 'setting_key', true);
+    const settings: Record<string, string> = {};
+    for (const r of rows) settings[r.setting_key] = r.setting_value;
+    res.json({ settings, rows });
+    return;
+  }
+
   const rows = db.prepare('SELECT * FROM system_settings ORDER BY setting_key').all() as Array<{
     setting_key: string;
     setting_value: string;
@@ -1159,8 +2376,49 @@ opsRouter.get('/settings', (_req, res) => {
   res.json({ settings, rows });
 });
 
-opsRouter.put('/settings', requirePermission('settings', 'configure'), (req: AuthenticatedRequest, res) => {
+opsRouter.put('/settings', requirePermission('settings', 'configure'), async (req: AuthenticatedRequest, res) => {
   const updates = (req.body?.settings || {}) as Record<string, string>;
+
+  const supa = getSupabaseAdmin();
+  if (supa) {
+    const upsertRows = Object.entries(updates).map(([k, v]) => ({
+      setting_key: k,
+      setting_value: String(v),
+      updated_by: req.user!.id,
+      updated_at: nowIsoIst(),
+    }));
+    if (upsertRows.length > 0) {
+      const { error } = await supa.from('system_settings').upsert(upsertRows, { onConflict: 'setting_key' });
+      if (error) {
+        res.status(500).json({ error: error.message });
+        return;
+      }
+    }
+    if (updates.outward_prefix) {
+      await supa.from('gate_pass_prefixes').update({ prefix: updates.outward_prefix }).eq('module', 'OUTWARD');
+    }
+    if (updates.inward_prefix) {
+      await supa.from('gate_pass_prefixes').update({ prefix: updates.inward_prefix }).eq('module', 'INWARD');
+    }
+    if (updates.transfer_prefix) {
+      await supa.from('gate_pass_prefixes').update({ prefix: updates.transfer_prefix }).eq('module', 'TRANSFER');
+    }
+    if (updates.repair_prefix) {
+      await supa.from('gate_pass_prefixes').update({ prefix: updates.repair_prefix }).eq('module', 'REPAIR');
+    }
+
+    await supaWriteAuditLog(supa, {
+      userId: req.user!.id,
+      username: req.user!.username,
+      action: 'SYSTEM_SETTINGS_UPDATED',
+      module: 'System Settings',
+      newValue: updates,
+      ipAddress: req.ip,
+    });
+    res.json({ message: 'System settings saved.' });
+    return;
+  }
+
   const upsert = db.prepare(
     `INSERT INTO system_settings (id, setting_key, setting_value, updated_by, updated_at)
      VALUES (?, ?, ?, ?, ?)

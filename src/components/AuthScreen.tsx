@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Lock, ShieldCheck, UserCheck, KeyRound, Eye, EyeOff } from 'lucide-react';
+import { Lock, ShieldCheck, UserCheck, KeyRound, Eye, EyeOff, AlertTriangle, RefreshCw } from 'lucide-react';
 import { apiRequest } from '../lib/api';
 import { useAuth } from '../context/AuthContext';
 import type { UserProfile } from '../types/ham';
@@ -9,6 +9,7 @@ const HOSPITAL_LOGO = '/src/assets/images/hospital_logo_crest_1797498775450.jpg'
 export function AuthScreen() {
   const { loginWithToken, notify } = useAuth();
   const [loadingStatus, setLoadingStatus] = useState(true);
+  const [statusError, setStatusError] = useState<string | null>(null);
   const [initialized, setInitialized] = useState(true);
   const [supabaseConnected, setSupabaseConnected] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -30,14 +31,26 @@ export function AuthScreen() {
     confirm_password: '',
   });
 
+  async function checkBootstrapStatus() {
+    setLoadingStatus(true);
+    setStatusError(null);
+    try {
+      const res = await apiRequest<{ initialized: boolean; supabaseConnected: boolean }>('/api/auth/bootstrap-status');
+      setInitialized(res.initialized);
+      setSupabaseConnected(res.supabaseConnected);
+    } catch (err) {
+      setStatusError(
+        err instanceof Error
+          ? err.message
+          : 'Unable to reach HAM-GPMS backend API. Verify Vercel API routes and Supabase configuration.',
+      );
+    } finally {
+      setLoadingStatus(false);
+    }
+  }
+
   useEffect(() => {
-    apiRequest<{ initialized: boolean; supabaseConnected: boolean }>('/api/auth/bootstrap-status')
-      .then((res) => {
-        setInitialized(res.initialized);
-        setSupabaseConnected(res.supabaseConnected);
-      })
-      .catch(() => setInitialized(true))
-      .finally(() => setLoadingStatus(false));
+    void checkBootstrapStatus();
   }, []);
 
   async function handleLogin(e: React.FormEvent) {
@@ -143,6 +156,30 @@ export function AuthScreen() {
         <div className="w-full max-w-lg bg-white border border-slate-200 rounded-xl p-8">
           {loadingStatus ? (
             <div className="py-12 text-center text-sm text-slate-500">Checking system initialization status...</div>
+          ) : statusError ? (
+            <div className="space-y-4">
+              <div className="flex items-start gap-3 p-4 bg-amber-50 border border-amber-200 rounded-lg">
+                <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
+                <div>
+                  <p className="text-sm font-bold text-[#0F2342]">Backend / Database Configuration Required</p>
+                  <p className="text-xs text-slate-700 mt-1 leading-relaxed">{statusError}</p>
+                </div>
+              </div>
+              <div className="p-4 bg-slate-50 border border-slate-200 rounded-lg text-xs text-slate-600 space-y-1.5">
+                <p className="font-semibold text-[#0F2342]">Deployment Checklist:</p>
+                <p>1. Set <strong>SUPABASE_URL</strong>, <strong>SUPABASE_ANON_KEY</strong>, <strong>SUPABASE_SERVICE_ROLE_KEY</strong>, and <strong>SESSION_SECRET</strong> in Environment Variables.</p>
+                <p>2. Run SQL migrations <strong>001_schema.sql</strong> through <strong>004_vercel_runtime.sql</strong> in Supabase SQL Editor.</p>
+                <p>3. Redeploy or click Retry below once environment variables are active.</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => void checkBootstrapStatus()}
+                className="w-full py-2.5 px-4 bg-[#0F2342] hover:bg-[#19345E] text-white font-semibold text-sm rounded-lg transition-colors flex items-center justify-center gap-2"
+              >
+                <RefreshCw className="w-4 h-4" />
+                Retry Connection
+              </button>
+            </div>
           ) : !initialized ? (
             <form onSubmit={handleBootstrap} className="space-y-4">
               <div className="mb-6">

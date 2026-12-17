@@ -17,11 +17,47 @@ import {
   toSqlVal,
   writeAuditLog,
 } from '../db.ts';
-import { getSupabaseAdmin, isSupabaseConfigured } from '../supabaseAdmin.ts';
+import {
+  indexBy,
+  supaEnsureBaseSeeds,
+  supaSeedOperationalHospitalData,
+  supaSelectAll,
+  supaWriteAuditLog,
+} from '../supaStore.ts';
+import {
+  getSupabaseAdmin,
+  getSupabaseAuthVerifier,
+  isSupabaseConfigured,
+  isVercelRuntime,
+} from '../supabaseAdmin.ts';
 
 export const authRouter = Router();
 
-authRouter.get('/bootstrap-status', (_req, res) => {
+authRouter.get('/bootstrap-status', async (_req, res) => {
+  const supa = getSupabaseAdmin();
+  if (isVercelRuntime() && !supa) {
+    res.status(503).json({
+      error:
+        'Supabase environment variables (SUPABASE_URL, SUPABASE_ANON_KEY, SUPABASE_SERVICE_ROLE_KEY) are not configured in Vercel Project Settings.',
+    });
+    return;
+  }
+
+  if (supa) {
+    const { count, error } = await supa.from('profiles').select('*', { count: 'exact', head: true });
+    if (error) {
+      res.status(503).json({
+        error: `Supabase connection error: ${error.message}. Ensure migrations 001_schema.sql, 002_functions_and_rls.sql, and 003_seed.sql have been executed.`,
+      });
+      return;
+    }
+    res.json({
+      initialized: (count ?? 0) > 0,
+      supabaseConnected: true,
+    });
+    return;
+  }
+
   const row = db.prepare('SELECT COUNT(*) as cnt FROM profiles').get() as { cnt: number };
   res.json({
     initialized: row.cnt > 0,
@@ -39,22 +75,154 @@ const bootstrapSchema = z.object({
   confirm_password: z.string().min(8).max(128),
 });
 
-authRouter.post('/bootstrap', (req, res) => {
-  const existing = db.prepare('SELECT COUNT(*) as cnt FROM profiles').get() as { cnt: number };
-  if (existing.cnt > 0) {
-    res.status(409).json({ error: 'System already initialized. Please sign in with your credentials.' });
-    return;
-  }
-
+authRouter.post('/bootstrap', async (req, res) => {
   const parsed = bootstrapSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid setup fields.' });
     return;
   }
-
   const data = parsed.data;
   if (data.password !== data.confirm_password) {
     res.status(400).json({ error: 'Password and Confirm Password do not match.' });
+    return;
+  }
+
+  const supa = getSupabaseAdmin();
+  if (isVercelRuntime() && !supa) {
+    res.status(503).json({ error: 'Supabase is not configured in Vercel environment variables.' });
+    return;
+  }
+
+  if (supa) {
+    try {
+      const { count, error: cntErr } = await supa.from('profiles').select('*', { count: 'exact', head: true });
+      if (cntErr) {
+        res.status(500).json({ error: `Supabase error: ${cntErr.message}` });
+        return;
+      }
+      if ((count ?? 0) > 0) {
+        res.status(409).json({ error: 'System already initialized. Please sign in with your credentials.' });
+        return;
+      }
+
+      await supaEnsureBaseSeeds(supa);
+
+      const [{ data: superRole }, { data: admDept }, { data: medSupDes }] = await Promise.all([
+        supa.from('roles').select('id, name').eq('code', 'SUPER_ADMIN').maybeSingle(),
+        supa.from('departments').select('id').eq('code', 'ADM').maybeSingle(),
+        supa.from('designations').select('id').eq('code', 'MED_SUP').maybeSingle(),
+      ]);
+
+      if (!superRole) {
+        res.status(500).json({ error: 'System roles not initialized in Supabase.' });
+        return;
+      }
+
+      const emailLower = data.email.toLowerCase();
+      const usernameLower = data.username.toLowerCase();
+
+      let userId: string | null = null;
+      const { data: createdAuth, error: authErr } = await supa.auth.admin.createUser({
+        email: emailLower,
+        password: data.password,
+        email_confirm: true,
+        user_metadata: {
+          employee_id: data.employee_id,
+          employee_name: data.employee_name,
+          username: usernameLower,
+        },
+      });
+
+      if (authErr) {
+        // Recover cleanly if a previous failed attempt already created the auth.users row
+        const { data: listData } = await supa.auth.admin.listUsers({ page: 1, perPage: 200 });
+        const existingAuth = listData?.users?.find((u) => u.email?.toLowerCase() === emailLower);
+        if (!existingAuth) {
+          res.status(400).json({ error: `Supabase Auth Error: ${authErr.message}` });
+          return;
+        }
+        await supa.auth.admin.updateUserById(existingAuth.id, { password: data.password, email_confirm: true });
+        userId = existingAuth.id;
+      } else {
+        userId = createdAuth.user?.id || null;
+      }
+
+      if (!userId) {
+        res.status(500).json({ error: 'Failed to provision Super Admin auth account.' });
+        return;
+      }
+
+      const { error: profErr } = await supa.from('profiles').insert({
+        id: userId,
+        employee_id: data.employee_id,
+        employee_name: data.employee_name,
+        username: usernameLower,
+        email: emailLower,
+        mobile_number: data.mobile_number,
+        department_id: admDept?.id ?? null,
+        designation_id: medSupDes?.id ?? null,
+        role_id: superRole.id,
+        account_status: 'Active',
+        password_change_required: false,
+        last_login_at: nowIsoIst(),
+      });
+
+      if (profErr) {
+        res.status(500).json({ error: `Profile creation failed: ${profErr.message}` });
+        return;
+      }
+
+      await supa.from('employees').upsert(
+        {
+          id: crypto.randomUUID(),
+          employee_id: data.employee_id,
+          name: data.employee_name,
+          department_id: admDept?.id ?? null,
+          designation_id: medSupDes?.id ?? null,
+          mobile_number: data.mobile_number,
+          email: emailLower,
+          status: 'Active',
+        },
+        { onConflict: 'employee_id', ignoreDuplicates: true }
+      );
+
+      await supaSeedOperationalHospitalData(supa, userId);
+
+      await supaWriteAuditLog(supa, {
+        userId,
+        username: usernameLower,
+        action: 'SUPER_ADMIN_BOOTSTRAP',
+        module: 'Authentication',
+        recordId: userId,
+        newValue: { employee_id: data.employee_id, email: emailLower, role: 'Super Administrator' },
+        ipAddress: req.ip,
+      });
+
+      const user = await loadUserWithPermissions(userId);
+      if (!user) {
+        res.status(500).json({ error: 'Failed to load initialized Super Admin profile.' });
+        return;
+      }
+
+      const token = signToken({
+        userId: user.id,
+        username: user.username,
+        roleId: user.role_id,
+        roleName: user.role_name,
+      });
+
+      res.status(201).json({ token, user });
+      return;
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Supabase bootstrap failed.' });
+      return;
+    }
+  }
+
+  // Local SQLite fallback
+  const existing = db.prepare('SELECT COUNT(*) as cnt FROM profiles').get() as { cnt: number };
+  if (existing.cnt > 0) {
+    res.status(409).json({ error: 'System already initialized. Please sign in with your credentials.' });
     return;
   }
 
@@ -126,7 +294,7 @@ authRouter.post('/bootstrap', (req, res) => {
     return;
   }
 
-  const user = loadUserWithPermissions(userId)!;
+  const user = (await loadUserWithPermissions(userId))!;
   const token = signToken({
     userId: user.id,
     username: user.username,
@@ -142,14 +310,101 @@ const loginSchema = z.object({
   password: z.string().min(1),
 });
 
-authRouter.post('/login', (req, res) => {
+authRouter.post('/login', async (req, res) => {
   const parsed = loginSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: 'Username/Email and password are required.' });
     return;
   }
-  const idLower = parsed.data.identifier.toLowerCase();
+  const idTrim = parsed.data.identifier.trim();
+  const idLower = idTrim.toLowerCase();
 
+  const supa = getSupabaseAdmin();
+  if (supa) {
+    const { data: profiles } = await supa
+      .from('profiles')
+      .select('id, username, email, employee_id, account_status, account_expiry_date');
+    const row = (profiles || []).find(
+      (p) =>
+        String(p.username).toLowerCase() === idLower ||
+        String(p.email).toLowerCase() === idLower ||
+        String(p.employee_id).toLowerCase() === idLower
+    );
+
+    const verifier = getSupabaseAuthVerifier();
+    let verified = false;
+    if (row && verifier) {
+      const { error: signErr } = await verifier.auth.signInWithPassword({
+        email: String(row.email),
+        password: parsed.data.password,
+      });
+      verified = !signErr;
+    }
+
+    if (!row || !verified) {
+      await supa
+        .from('login_history')
+        .insert({
+          id: crypto.randomUUID(),
+          user_id: row?.id ?? null,
+          username: idLower,
+          status: 'Failed',
+          ip_address: req.ip ?? null,
+          user_agent: req.headers['user-agent'] ?? null,
+        })
+        .then(() => null, () => null);
+
+      res.status(401).json({ error: 'Invalid credentials. Please verify your username/email and password.' });
+      return;
+    }
+
+    if (row.account_status !== 'Active') {
+      res.status(403).json({ error: `Account is ${row.account_status}. Contact the Super Administrator.` });
+      return;
+    }
+
+    if (row.account_expiry_date) {
+      const todayIst = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+      if (String(row.account_expiry_date) < todayIst) {
+        res.status(403).json({ error: 'Your account validity period has expired.' });
+        return;
+      }
+    }
+
+    await supa
+      .from('profiles')
+      .update({ last_login_at: nowIsoIst(), updated_at: nowIsoIst() })
+      .eq('id', row.id);
+
+    await supa
+      .from('login_history')
+      .insert({
+        id: crypto.randomUUID(),
+        user_id: row.id,
+        username: String(row.username),
+        status: 'Success',
+        ip_address: req.ip ?? null,
+        user_agent: req.headers['user-agent'] ?? null,
+      })
+      .then(() => null, () => null);
+
+    const user = await loadUserWithPermissions(String(row.id));
+    if (!user) {
+      res.status(403).json({ error: 'User role or permissions unavailable.' });
+      return;
+    }
+
+    const token = signToken({
+      userId: user.id,
+      username: user.username,
+      roleId: user.role_id,
+      roleName: user.role_name,
+    });
+    res.json({ token, user });
+    return;
+  }
+
+  // Local SQLite login
   const row = db
     .prepare(
       `SELECT id, username, password_hash, account_status, account_expiry_date
@@ -210,7 +465,7 @@ authRouter.post('/login', (req, res) => {
     req.headers['user-agent'] ?? null
   );
 
-  const user = loadUserWithPermissions(row.id)!;
+  const user = (await loadUserWithPermissions(row.id))!;
   const token = signToken({
     userId: user.id,
     username: user.username,
@@ -243,6 +498,43 @@ authRouter.post('/change-password', requireAuth, async (req: AuthenticatedReques
     return;
   }
 
+  const supa = getSupabaseAdmin();
+  if (supa) {
+    const verifier = getSupabaseAuthVerifier();
+    const { error: verifyErr } = await verifier!.auth.signInWithPassword({
+      email: req.user!.email,
+      password: current_password,
+    });
+    if (verifyErr) {
+      res.status(400).json({ error: 'Current password is incorrect.' });
+      return;
+    }
+
+    const { error: updErr } = await supa.auth.admin.updateUserById(req.user!.id, { password: new_password });
+    if (updErr) {
+      res.status(400).json({ error: updErr.message });
+      return;
+    }
+
+    await supa
+      .from('profiles')
+      .update({ password_change_required: false, updated_at: nowIsoIst() })
+      .eq('id', req.user!.id);
+
+    await supaWriteAuditLog(supa, {
+      userId: req.user!.id,
+      username: req.user!.username,
+      action: 'PASSWORD_CHANGED',
+      module: 'Authentication',
+      recordId: req.user!.id,
+      ipAddress: req.ip,
+    });
+
+    const updated = await loadUserWithPermissions(req.user!.id);
+    res.json({ message: 'Password updated successfully.', user: updated });
+    return;
+  }
+
   const row = db.prepare('SELECT password_hash FROM profiles WHERE id = ?').get(req.user!.id) as
     | { password_hash: string }
     | undefined;
@@ -265,7 +557,7 @@ authRouter.post('/change-password', requireAuth, async (req: AuthenticatedReques
     ipAddress: req.ip,
   });
 
-  const updated = loadUserWithPermissions(req.user!.id);
+  const updated = await loadUserWithPermissions(req.user!.id);
   res.json({ message: 'Password updated successfully.', user: updated });
 });
 
@@ -275,7 +567,38 @@ authRouter.post('/change-password', requireAuth, async (req: AuthenticatedReques
 export const usersRouter = Router();
 usersRouter.use(requireAuth);
 
-usersRouter.get('/', requirePermission('users', 'view'), (_req, res) => {
+usersRouter.get('/', requirePermission('users', 'view'), async (_req, res) => {
+  const supa = getSupabaseAdmin();
+  if (supa) {
+    const [profiles, roles, depts, desigs] = await Promise.all([
+      supaSelectAll<Record<string, unknown>>(supa, 'profiles', 'created_at', false),
+      supaSelectAll<Record<string, unknown>>(supa, 'roles'),
+      supaSelectAll<Record<string, unknown>>(supa, 'departments'),
+      supaSelectAll<Record<string, unknown>>(supa, 'designations'),
+    ]);
+    const roleMap = indexBy(roles);
+    const deptMap = indexBy(depts);
+    const desigMap = indexBy(desigs);
+    const profMap = indexBy(profiles);
+
+    const users = profiles.map((p) => {
+      const r = roleMap.get(String(p.role_id));
+      const d = p.department_id ? deptMap.get(String(p.department_id)) : undefined;
+      const des = p.designation_id ? desigMap.get(String(p.designation_id)) : undefined;
+      const cb = p.created_by ? profMap.get(String(p.created_by)) : undefined;
+      return {
+        ...p,
+        department_name: d?.name ?? null,
+        designation_name: des?.name ?? null,
+        role_code: r?.code ?? null,
+        role_name: r?.name ?? null,
+        created_by_name: cb?.employee_name ?? null,
+      };
+    });
+    res.json({ users });
+    return;
+  }
+
   const rows = db
     .prepare(
       `SELECT p.id, p.employee_id, p.employee_name, p.username, p.email, p.mobile_number,
@@ -323,19 +646,23 @@ usersRouter.post('/', requirePermission('users', 'create'), async (req: Authenti
     return;
   }
 
-  const dup = db
-    .prepare('SELECT id FROM profiles WHERE lower(username) = ? OR lower(email) = ? OR lower(employee_id) = ?')
-    .get(d.username.toLowerCase(), d.email.toLowerCase(), d.employee_id.toLowerCase());
-  if (dup) {
-    res.status(409).json({ error: 'Username, Email, or Employee ID already exists.' });
-    return;
-  }
-
-  let userId: string = crypto.randomUUID();
-
-  // Optional Supabase Auth Admin provisioning when SUPABASE_SERVICE_ROLE_KEY is configured
   const supa = getSupabaseAdmin();
   if (supa) {
+    const existingProfiles = await supaSelectAll<{ username: string; email: string; employee_id: string }>(
+      supa,
+      'profiles'
+    );
+    const dup = existingProfiles.find(
+      (p) =>
+        p.username.toLowerCase() === d.username.toLowerCase() ||
+        p.email.toLowerCase() === d.email.toLowerCase() ||
+        p.employee_id.toLowerCase() === d.employee_id.toLowerCase()
+    );
+    if (dup) {
+      res.status(409).json({ error: 'Username, Email, or Employee ID already exists.' });
+      return;
+    }
+
     const { data: supaUser, error: supaErr } = await supa.auth.admin.createUser({
       email: d.email.toLowerCase(),
       password: d.initial_password,
@@ -346,13 +673,76 @@ usersRouter.post('/', requirePermission('users', 'create'), async (req: Authenti
         username: d.username.toLowerCase(),
       },
     });
-    if (supaErr) {
-      res.status(400).json({ error: `Supabase Auth Error: ${supaErr.message}` });
+    if (supaErr || !supaUser.user?.id) {
+      res.status(400).json({ error: `Supabase Auth Error: ${supaErr?.message || 'Unable to create auth user.'}` });
       return;
     }
-    if (supaUser.user?.id) userId = supaUser.user.id;
+
+    const userId = supaUser.user.id;
+    const { error: profErr } = await supa.from('profiles').insert({
+      id: userId,
+      employee_id: d.employee_id,
+      employee_name: d.employee_name,
+      username: d.username.toLowerCase(),
+      email: d.email.toLowerCase(),
+      mobile_number: d.mobile_number,
+      department_id: d.department_id,
+      designation_id: d.designation_id || null,
+      role_id: d.role_id,
+      account_status: d.account_status,
+      password_change_required: d.password_change_required,
+      account_expiry_date: d.account_expiry_date || null,
+      created_by: req.user!.id,
+    });
+    if (profErr) {
+      res.status(400).json({ error: profErr.message });
+      return;
+    }
+
+    await supa.from('employees').upsert(
+      {
+        id: crypto.randomUUID(),
+        employee_id: d.employee_id,
+        name: d.employee_name,
+        department_id: d.department_id,
+        designation_id: d.designation_id || null,
+        mobile_number: d.mobile_number,
+        email: d.email.toLowerCase(),
+        status: 'Active',
+      },
+      { onConflict: 'employee_id', ignoreDuplicates: true }
+    );
+
+    await supaWriteAuditLog(supa, {
+      userId: req.user!.id,
+      username: req.user!.username,
+      action: 'USER_CREATED',
+      module: 'User Management',
+      recordId: userId,
+      newValue: {
+        employee_id: d.employee_id,
+        username: d.username.toLowerCase(),
+        email: d.email.toLowerCase(),
+        role_id: d.role_id,
+        department_id: d.department_id,
+        password_change_required: d.password_change_required,
+      },
+      ipAddress: req.ip,
+    });
+
+    res.status(201).json({ id: userId, message: 'User account created successfully.' });
+    return;
   }
 
+  const dup = db
+    .prepare('SELECT id FROM profiles WHERE lower(username) = ? OR lower(email) = ? OR lower(employee_id) = ?')
+    .get(d.username.toLowerCase(), d.email.toLowerCase(), d.employee_id.toLowerCase());
+  if (dup) {
+    res.status(409).json({ error: 'Username, Email, or Employee ID already exists.' });
+    return;
+  }
+
+  const userId: string = crypto.randomUUID();
   const passwordHash = hashPassword(d.initial_password);
 
   db.prepare(
@@ -378,7 +768,6 @@ usersRouter.post('/', requirePermission('users', 'create'), async (req: Authenti
     req.user!.id
   );
 
-  // Sync employee master if not present
   db.prepare(
     `INSERT OR IGNORE INTO employees (id, employee_id, name, department_id, designation_id, mobile_number, email, status)
      VALUES (?, ?, ?, ?, ?, ?, ?, 'Active')`
@@ -423,20 +812,62 @@ const updateUserSchema = z.object({
   account_expiry_date: z.string().optional().nullable(),
 });
 
-usersRouter.patch('/:id', requirePermission('users', 'edit'), (req: AuthenticatedRequest, res) => {
+usersRouter.patch('/:id', requirePermission('users', 'edit'), async (req: AuthenticatedRequest, res) => {
   const { id } = req.params;
-  const existing = db.prepare('SELECT * FROM profiles WHERE id = ?').get(id) as Record<string, unknown> | undefined;
-  if (!existing) {
-    res.status(404).json({ error: 'User not found.' });
-    return;
-  }
-
   const parsed = updateUserSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: 'Invalid update payload.' });
     return;
   }
   const d = parsed.data;
+
+  const supa = getSupabaseAdmin();
+  if (supa) {
+    const { data: existing } = await supa.from('profiles').select('*').eq('id', id).maybeSingle();
+    if (!existing) {
+      res.status(404).json({ error: 'User not found.' });
+      return;
+    }
+
+    const patch: Record<string, unknown> = { updated_at: nowIsoIst() };
+    if (d.employee_name !== undefined) patch.employee_name = d.employee_name;
+    if (d.mobile_number !== undefined) patch.mobile_number = d.mobile_number;
+    if (d.department_id !== undefined) patch.department_id = d.department_id;
+    if (d.designation_id !== undefined) patch.designation_id = d.designation_id;
+    if (d.role_id !== undefined) patch.role_id = d.role_id;
+    if (d.account_status !== undefined) patch.account_status = d.account_status;
+    if (d.password_change_required !== undefined) patch.password_change_required = d.password_change_required;
+    if (d.account_expiry_date !== undefined) patch.account_expiry_date = d.account_expiry_date || null;
+
+    const { error } = await supa.from('profiles').update(patch).eq('id', id);
+    if (error) {
+      res.status(400).json({ error: error.message });
+      return;
+    }
+
+    await supaWriteAuditLog(supa, {
+      userId: req.user!.id,
+      username: req.user!.username,
+      action: d.role_id && d.role_id !== existing.role_id ? 'ROLE_CHANGED' : 'USER_UPDATED',
+      module: 'User Management',
+      recordId: id,
+      previousValue: {
+        role_id: existing.role_id,
+        department_id: existing.department_id,
+        account_status: existing.account_status,
+      },
+      newValue: d,
+      ipAddress: req.ip,
+    });
+    res.json({ message: 'User profile updated.' });
+    return;
+  }
+
+  const existing = db.prepare('SELECT * FROM profiles WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+  if (!existing) {
+    res.status(404).json({ error: 'User not found.' });
+    return;
+  }
 
   db.prepare(
     `UPDATE profiles SET
@@ -499,17 +930,45 @@ usersRouter.post('/:id/reset-password', requirePermission('users', 'edit'), asyn
     return;
   }
 
+  const supa = getSupabaseAdmin();
+  if (supa) {
+    const { data: target } = await supa.from('profiles').select('id, username').eq('id', id).maybeSingle();
+    if (!target) {
+      res.status(404).json({ error: 'User not found.' });
+      return;
+    }
+
+    const { error: authErr } = await supa.auth.admin.updateUserById(id, { password: parsed.data.new_password });
+    if (authErr) {
+      res.status(400).json({ error: authErr.message });
+      return;
+    }
+
+    await supa
+      .from('profiles')
+      .update({ password_change_required: parsed.data.password_change_required, updated_at: nowIsoIst() })
+      .eq('id', id);
+
+    await supaWriteAuditLog(supa, {
+      userId: req.user!.id,
+      username: req.user!.username,
+      action: 'PASSWORD_RESET_BY_ADMIN',
+      module: 'User Management',
+      recordId: id,
+      newValue: { target_username: target.username, force_change: parsed.data.password_change_required },
+      ipAddress: req.ip,
+    });
+
+    res.json({ message: `Password reset for ${target.username}.` });
+    return;
+  }
+
   const target = db.prepare('SELECT id, username FROM profiles WHERE id = ?').get(id) as
     | { id: string; username: string }
     | undefined;
   if (!target) {
     res.status(404).json({ error: 'User not found.' });
     return;
-  }
-
-  const supa = getSupabaseAdmin();
-  if (supa) {
-    await supa.auth.admin.updateUserById(id, { password: parsed.data.new_password }).catch(() => null);
   }
 
   db.prepare(
@@ -529,7 +988,22 @@ usersRouter.post('/:id/reset-password', requirePermission('users', 'edit'), asyn
   res.json({ message: `Password reset for ${target.username}.` });
 });
 
-usersRouter.get('/login-history', requirePermission('users', 'view'), (_req, res) => {
+usersRouter.get('/login-history', requirePermission('users', 'view'), async (_req, res) => {
+  const supa = getSupabaseAdmin();
+  if (supa) {
+    const [{ data: histRows }, profiles] = await Promise.all([
+      supa.from('login_history').select('*').order('created_at', { ascending: false }).limit(200),
+      supaSelectAll<Record<string, unknown>>(supa, 'profiles'),
+    ]);
+    const profMap = indexBy(profiles);
+    const history = (histRows || []).map((lh) => ({
+      ...lh,
+      employee_name: lh.user_id ? profMap.get(String(lh.user_id))?.employee_name ?? null : null,
+    }));
+    res.json({ history });
+    return;
+  }
+
   const rows = db
     .prepare(
       `SELECT lh.*, p.employee_name
@@ -541,19 +1015,59 @@ usersRouter.get('/login-history', requirePermission('users', 'view'), (_req, res
   res.json({ history: rows });
 });
 
-usersRouter.get('/roles', requirePermission('users', 'view'), (_req, res) => {
+usersRouter.get('/roles', requirePermission('users', 'view'), async (_req, res) => {
+  const supa = getSupabaseAdmin();
+  if (supa) {
+    const [roles, permissions, rpRows] = await Promise.all([
+      supaSelectAll<Record<string, unknown>>(supa, 'roles', 'name', true),
+      supaSelectAll<Record<string, unknown>>(supa, 'permissions', 'module', true),
+      supa.from('role_permissions').select('role_id, permission_id').eq('granted', true),
+    ]);
+    res.json({ roles, permissions, rolePermissions: rpRows.data || [] });
+    return;
+  }
+
   const roles = db.prepare('SELECT * FROM roles ORDER BY name').all();
   const perms = db.prepare('SELECT * FROM permissions ORDER BY module, action').all();
   const rolePerms = db.prepare('SELECT role_id, permission_id FROM role_permissions WHERE granted = 1').all();
   res.json({ roles, permissions: perms, rolePermissions: rolePerms });
 });
 
-usersRouter.put('/roles/:roleId/permissions', requirePermission('users', 'configure'), (req: AuthenticatedRequest, res) => {
+usersRouter.put('/roles/:roleId/permissions', requirePermission('users', 'configure'), async (req: AuthenticatedRequest, res) => {
   const { roleId } = req.params;
   const schema = z.object({ permissionIds: z.array(z.string()) });
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: 'Invalid permissions payload.' });
+    return;
+  }
+
+  const supa = getSupabaseAdmin();
+  if (supa) {
+    await supa.from('role_permissions').delete().eq('role_id', roleId);
+    if (parsed.data.permissionIds.length > 0) {
+      const inserts = parsed.data.permissionIds.map((pid) => ({
+        id: crypto.randomUUID(),
+        role_id: roleId,
+        permission_id: pid,
+        granted: true,
+      }));
+      const { error } = await supa.from('role_permissions').insert(inserts);
+      if (error) {
+        res.status(500).json({ error: error.message });
+        return;
+      }
+    }
+    await supaWriteAuditLog(supa, {
+      userId: req.user!.id,
+      username: req.user!.username,
+      action: 'ROLE_PERMISSIONS_UPDATED',
+      module: 'Role Management',
+      recordId: roleId,
+      newValue: { permission_count: parsed.data.permissionIds.length },
+      ipAddress: req.ip,
+    });
+    res.json({ message: 'Role permissions saved.' });
     return;
   }
 

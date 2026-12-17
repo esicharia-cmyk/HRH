@@ -1,7 +1,10 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import path from 'node:path';
-import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
+import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
+
+import { isSupabaseConfigured, isVercelRuntime } from './supabaseAdmin.ts';
 
 export type SqlVal = SQLInputValue;
 
@@ -16,14 +19,29 @@ export function toSqlVal(v: unknown): SqlVal {
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const UPLOAD_DIR = path.join(DATA_DIR, 'uploads');
 
-if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
-if (!fs.existsSync(UPLOAD_DIR)) fs.mkdirSync(UPLOAD_DIR, { recursive: true });
-
 export const UPLOADS_ROOT = UPLOAD_DIR;
-export const db = new DatabaseSync(path.join(DATA_DIR, 'ham_gpms.sqlite'));
 
-db.exec('PRAGMA journal_mode = WAL;');
-db.exec('PRAGMA foreign_keys = ON;');
+let _sqliteDb: DatabaseSync | null = null;
+
+export function getSqliteDb(): DatabaseSync {
+  if (_sqliteDb) return _sqliteDb;
+  if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
+  if (!fs.existsSync(UPLOAD_DIR)) fs.mkdirSync(UPLOAD_DIR, { recursive: true });
+  const require = createRequire(import.meta.url);
+  const { DatabaseSync: SqliteDatabaseSync } = require('node:sqlite') as typeof import('node:sqlite');
+  _sqliteDb = new SqliteDatabaseSync(path.join(DATA_DIR, 'ham_gpms.sqlite'));
+  _sqliteDb.exec('PRAGMA journal_mode = WAL;');
+  _sqliteDb.exec('PRAGMA foreign_keys = ON;');
+  return _sqliteDb;
+}
+
+export const db: DatabaseSync = new Proxy({} as DatabaseSync, {
+  get(_target, prop) {
+    const inst = getSqliteDb();
+    const val = (inst as unknown as Record<PropertyKey, unknown>)[prop];
+    return typeof val === 'function' ? val.bind(inst) : val;
+  },
+});
 
 export function nowIsoIst(): string {
   return new Date().toISOString();
@@ -38,7 +56,8 @@ export function currentTimeIst(): string {
 }
 
 export function initSchemaAndSeeds(): void {
-  db.exec(`
+  if (isSupabaseConfigured() || isVercelRuntime()) return;
+  getSqliteDb().exec(`
     CREATE TABLE IF NOT EXISTS roles (
       id TEXT PRIMARY KEY,
       code TEXT UNIQUE NOT NULL,
