@@ -237,7 +237,6 @@ opsRouter.put('/workflows/:id', requirePermission('masters', 'configure'), async
       movement_type: d.movement_type,
       department_id: d.department_id || null,
       asset_category_id: d.asset_category_id || null,
-      updated_at: nowIsoIst(),
     };
     if (d.is_active !== undefined) patch.is_active = d.is_active;
 
@@ -295,7 +294,7 @@ opsRouter.put('/workflows/:id', requirePermission('masters', 'configure'), async
     db.prepare(
       `UPDATE approval_workflows
        SET workflow_name = ?, department_id = ?, asset_category_id = ?, movement_type = ?,
-           is_active = COALESCE(?, is_active), updated_at = ?
+           is_active = COALESCE(?, is_active)
        WHERE id = ?`
     ).run(
       d.workflow_name,
@@ -303,7 +302,6 @@ opsRouter.put('/workflows/:id', requirePermission('masters', 'configure'), async
       d.asset_category_id || null,
       d.movement_type,
       d.is_active !== undefined ? (d.is_active ? 1 : 0) : null,
-      nowIsoIst(),
       id
     );
 
@@ -360,7 +358,7 @@ opsRouter.patch('/workflows/:id/status', requirePermission('masters', 'configure
     }
     const { error } = await supa
       .from('approval_workflows')
-      .update({ is_active: parsed.data.is_active, updated_at: nowIsoIst() })
+      .update({ is_active: parsed.data.is_active })
       .eq('id', id);
     if (error) {
       res.status(500).json({ error: error.message });
@@ -385,9 +383,8 @@ opsRouter.patch('/workflows/:id/status', requirePermission('masters', 'configure
     res.status(404).json({ error: 'Approval workflow not found.' });
     return;
   }
-  db.prepare('UPDATE approval_workflows SET is_active = ?, updated_at = ? WHERE id = ?').run(
+  db.prepare('UPDATE approval_workflows SET is_active = ? WHERE id = ?').run(
     parsed.data.is_active ? 1 : 0,
-    nowIsoIst(),
     id
   );
   writeAuditLog({
