@@ -9,6 +9,11 @@ import { getSupabaseAdmin } from '../supabaseAdmin.ts';
 export const mastersRouter = Router();
 mastersRouter.use(requireAuth);
 
+let activeBundleCache: { value: Record<string, unknown[]>; expiresAt: number } | null = null;
+function invalidateMastersBundleCache(): void {
+  activeBundleCache = null;
+}
+
 interface MasterConfig {
   table: string;
   label: string;
@@ -271,6 +276,11 @@ mastersRouter.get('/bundle', async (req, res) => {
   const supa = getSupabaseAdmin();
 
   if (supa) {
+    if (!includeInactive && activeBundleCache && activeBundleCache.expiresAt > Date.now()) {
+      res.json(activeBundleCache.value);
+      return;
+    }
+
     const entries = Object.entries(MASTER_CONFIGS);
     const results = await Promise.all(
       entries.map(async ([key, cfg]) => {
@@ -287,6 +297,9 @@ mastersRouter.get('/bundle', async (req, res) => {
       .eq('is_active', true)
       .order('name', { ascending: true });
     bundle.roles = roles || [];
+    if (!includeInactive) {
+      activeBundleCache = { value: bundle, expiresAt: Date.now() + 30_000 };
+    }
     res.json(bundle);
     return;
   }
@@ -392,6 +405,7 @@ mastersRouter.post('/:masterKey', requirePermission('masters', 'create'), async 
       newValue: created,
       ipAddress: req.ip,
     });
+    invalidateMastersBundleCache();
     res.status(201).json({ item: created });
     return;
   }
@@ -484,6 +498,7 @@ mastersRouter.put('/:masterKey/:id', requirePermission('masters', 'edit'), async
       newValue: updated,
       ipAddress: req.ip,
     });
+    invalidateMastersBundleCache();
     res.json({ item: updated });
     return;
   }
@@ -594,6 +609,7 @@ mastersRouter.patch('/:masterKey/:id/status', requirePermission('masters', 'edit
       newValue: updated,
       ipAddress: req.ip,
     });
+    invalidateMastersBundleCache();
     res.json({ item: updated });
     return;
   }
@@ -671,6 +687,7 @@ mastersRouter.post('/:masterKey/import', requirePermission('masters', 'create'),
       changedByUsername: req.user!.username,
       newValue: { inserted, skipped: errors.length },
     });
+    invalidateMastersBundleCache();
     res.json({ inserted, errors });
     return;
   }

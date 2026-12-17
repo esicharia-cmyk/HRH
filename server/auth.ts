@@ -6,7 +6,40 @@ import { getSupabaseAdmin } from './supabaseAdmin.ts';
 const EPHEMERAL_SECRET = crypto.randomBytes(32).toString('hex');
 
 function getSigningSecret(): string {
-  return process.env.SESSION_SECRET || EPHEMERAL_SECRET;
+  if (process.env.SESSION_SECRET) return process.env.SESSION_SECRET;
+  if (process.env.SUPABASE_SERVICE_ROLE_KEY) {
+    return crypto
+      .createHmac('sha256', process.env.SUPABASE_SERVICE_ROLE_KEY)
+      .update('ham-gpms-session-signing-v1')
+      .digest('hex');
+  }
+  return EPHEMERAL_SECRET;
+}
+
+// Short-lived in-memory caches to avoid 6 Supabase HTTP calls on every serverless request
+interface CacheEntry<T> {
+  value: T;
+  expiresAt: number;
+}
+const USER_AUTH_CACHE_TTL_MS = 20_000;
+const RBAC_CACHE_TTL_MS = 60_000;
+const PERMS_CACHE_TTL_MS = 300_000;
+
+const userAuthCache = new Map<string, CacheEntry<AuthenticatedUser>>();
+let permsCache: CacheEntry<Map<string, { module: string; action: string }>> | null = null;
+let rolePermsCache: CacheEntry<Map<string, string[]>> | null = null;
+let rolesByIdCache: CacheEntry<Map<string, { id: string; code: string; name: string }>> | null = null;
+
+export function invalidateUserAuthCache(userId?: string): void {
+  if (userId) userAuthCache.delete(userId);
+  else userAuthCache.clear();
+}
+
+export function invalidateRbacCache(): void {
+  permsCache = null;
+  rolePermsCache = null;
+  rolesByIdCache = null;
+  userAuthCache.clear();
 }
 
 export function hashPassword(password: string): string {
@@ -88,7 +121,19 @@ export interface AuthenticatedRequest extends Request {
 export async function loadUserWithPermissions(userId: string): Promise<AuthenticatedUser | null> {
   const supa = getSupabaseAdmin();
   if (supa) {
-    const { data: prof } = await supa.from('profiles').select('*').eq('id', userId).maybeSingle();
+    const now = Date.now();
+    const cachedUser = userAuthCache.get(userId);
+    if (cachedUser && cachedUser.expiresAt > now) {
+      return cachedUser.value;
+    }
+
+    const { data: prof } = await supa
+      .from('profiles')
+      .select(
+        'id, employee_id, employee_name, username, email, mobile_number, department_id, designation_id, role_id, account_status, password_change_required, account_expiry_date'
+      )
+      .eq('id', userId)
+      .maybeSingle();
     if (!prof || prof.account_status !== 'Active') return null;
 
     if (prof.account_expiry_date) {
@@ -96,32 +141,60 @@ export async function loadUserWithPermissions(userId: string): Promise<Authentic
       if (String(prof.account_expiry_date) < todayIst) return null;
     }
 
-    const [{ data: role }, { data: dept }, { data: desig }, { data: rpRows }, { data: permRows }] = await Promise.all([
-      supa.from('roles').select('id, code, name').eq('id', prof.role_id).maybeSingle(),
+    const needPerms = !permsCache || permsCache.expiresAt <= now;
+    const needRolePerms = !rolePermsCache || rolePermsCache.expiresAt <= now;
+    const needRoles = !rolesByIdCache || rolesByIdCache.expiresAt <= now;
+
+    const [{ data: dept }, { data: desig }, rolesRes, rpRes, permRes] = await Promise.all([
       prof.department_id
         ? supa.from('departments').select('name').eq('id', prof.department_id).maybeSingle()
         : Promise.resolve({ data: null }),
       prof.designation_id
         ? supa.from('designations').select('name').eq('id', prof.designation_id).maybeSingle()
         : Promise.resolve({ data: null }),
-      supa.from('role_permissions').select('permission_id, granted').eq('role_id', prof.role_id).eq('granted', true),
-      supa.from('permissions').select('id, module, action'),
+      needRoles ? supa.from('roles').select('id, code, name') : Promise.resolve({ data: null }),
+      needRolePerms
+        ? supa.from('role_permissions').select('role_id, permission_id').eq('granted', true)
+        : Promise.resolve({ data: null }),
+      needPerms ? supa.from('permissions').select('id, module, action') : Promise.resolve({ data: null }),
     ]);
 
+    if (needRoles && rolesRes.data) {
+      const rMap = new Map<string, { id: string; code: string; name: string }>();
+      for (const r of rolesRes.data) rMap.set(String(r.id), { id: String(r.id), code: String(r.code), name: String(r.name) });
+      rolesByIdCache = { value: rMap, expiresAt: now + RBAC_CACHE_TTL_MS };
+    }
+    if (needPerms && permRes.data) {
+      const pMap = new Map<string, { module: string; action: string }>();
+      for (const p of permRes.data) pMap.set(String(p.id), { module: String(p.module), action: String(p.action) });
+      permsCache = { value: pMap, expiresAt: now + PERMS_CACHE_TTL_MS };
+    }
+    if (needRolePerms && rpRes.data) {
+      const rpMap = new Map<string, string[]>();
+      for (const rp of rpRes.data) {
+        const rid = String(rp.role_id);
+        const list = rpMap.get(rid) || [];
+        list.push(String(rp.permission_id));
+        rpMap.set(rid, list);
+      }
+      rolePermsCache = { value: rpMap, expiresAt: now + RBAC_CACHE_TTL_MS };
+    }
+
+    const role = rolesByIdCache?.value.get(String(prof.role_id));
     if (!role) return null;
 
-    const permMap = new Map<string, { module: string; action: string }>();
-    for (const p of permRows || []) permMap.set(String(p.id), { module: String(p.module), action: String(p.action) });
+    const permMap = permsCache?.value ?? new Map<string, { module: string; action: string }>();
+    const grantedIds = rolePermsCache?.value.get(String(prof.role_id)) || [];
 
     const permissions: Record<string, string[]> = {};
-    for (const rp of rpRows || []) {
-      const pm = permMap.get(String(rp.permission_id));
+    for (const pid of grantedIds) {
+      const pm = permMap.get(pid);
       if (!pm) continue;
       if (!permissions[pm.module]) permissions[pm.module] = [];
       permissions[pm.module].push(pm.action);
     }
 
-    return {
+    const authUser: AuthenticatedUser = {
       id: String(prof.id),
       employee_id: String(prof.employee_id),
       employee_name: String(prof.employee_name),
@@ -139,6 +212,8 @@ export async function loadUserWithPermissions(userId: string): Promise<Authentic
       password_change_required: Boolean(prof.password_change_required),
       permissions,
     };
+    userAuthCache.set(userId, { value: authUser, expiresAt: now + USER_AUTH_CACHE_TTL_MS });
+    return authUser;
   }
 
   const row = db

@@ -1302,32 +1302,45 @@ opsRouter.get('/dashboard/summary', requirePermission('dashboard', 'view'), asyn
   const supa = getSupabaseAdmin();
   if (supa) {
     const [
-      assets,
-      assetTypes,
-      assetStatuses,
-      depts,
-      cats,
-      outPasses,
-      outItems,
-      inPasses,
-      inItems,
-      vendors,
-      repairs,
-      repStatuses,
+      { data: assetsRows },
+      { data: assetTypesRows },
+      { data: assetStatusesRows },
+      { data: deptsRows },
+      { data: catsRows },
+      { data: outPassesRows },
+      { data: outItemsRows },
+      { data: inPassesRows },
+      { data: inItemsRows },
+      { data: vendorsRows },
+      { data: repairsRows },
+      { data: repStatusesRows },
     ] = await Promise.all([
-      supaSelectAll<Record<string, unknown>>(supa, 'assets'),
-      supaSelectAll<Record<string, unknown>>(supa, 'asset_types'),
-      supaSelectAll<Record<string, unknown>>(supa, 'asset_statuses'),
-      supaSelectAll<Record<string, unknown>>(supa, 'departments'),
-      supaSelectAll<Record<string, unknown>>(supa, 'asset_categories'),
-      supaSelectAll<Record<string, unknown>>(supa, 'outward_gate_passes'),
-      supaSelectAll<Record<string, unknown>>(supa, 'outward_gate_pass_items'),
-      supaSelectAll<Record<string, unknown>>(supa, 'inward_gate_passes'),
-      supaSelectAll<Record<string, unknown>>(supa, 'inward_gate_pass_items'),
-      supaSelectAll<Record<string, unknown>>(supa, 'vendors'),
-      supaSelectAll<Record<string, unknown>>(supa, 'repair_requests'),
-      supaSelectAll<Record<string, unknown>>(supa, 'repair_statuses'),
+      supa.from('assets').select('asset_type_id, status_id, current_department_id, category_id, purchase_cost'),
+      supa.from('asset_types').select('id, code'),
+      supa.from('asset_statuses').select('id, code'),
+      supa.from('departments').select('id, name, is_active'),
+      supa.from('asset_categories').select('id, name, is_active'),
+      supa.from('outward_gate_passes').select('id, approval_status, expected_return_date, outward_date, vendor_id, destination_name'),
+      supa.from('outward_gate_pass_items').select('outward_pass_id, quantity_outward, quantity_returned'),
+      supa.from('inward_gate_passes').select('id, inward_date'),
+      supa.from('inward_gate_pass_items').select('inward_pass_id, quantity_accepted'),
+      supa.from('vendors').select('id, name'),
+      supa.from('repair_requests').select('repair_status_id, estimated_cost, actual_cost'),
+      supa.from('repair_statuses').select('id, name'),
     ]);
+
+    const assets = (assetsRows || []) as Array<Record<string, unknown>>;
+    const assetTypes = (assetTypesRows || []) as Array<Record<string, unknown>>;
+    const assetStatuses = (assetStatusesRows || []) as Array<Record<string, unknown>>;
+    const depts = (deptsRows || []) as Array<Record<string, unknown>>;
+    const cats = (catsRows || []) as Array<Record<string, unknown>>;
+    const outPasses = (outPassesRows || []) as Array<Record<string, unknown>>;
+    const outItems = (outItemsRows || []) as Array<Record<string, unknown>>;
+    const inPasses = (inPassesRows || []) as Array<Record<string, unknown>>;
+    const inItems = (inItemsRows || []) as Array<Record<string, unknown>>;
+    const vendors = (vendorsRows || []) as Array<Record<string, unknown>>;
+    const repairs = (repairsRows || []) as Array<Record<string, unknown>>;
+    const repStatuses = (repStatusesRows || []) as Array<Record<string, unknown>>;
 
     const typeCodeById = new Map(assetTypes.map((t) => [String(t.id), String(t.code)]));
     const statCodeById = new Map(assetStatuses.map((s) => [String(s.id), String(s.code)]));
@@ -2352,9 +2365,18 @@ opsRouter.get('/audit-logs', requirePermission('audit_trail', 'view'), async (_r
   res.json({ logs });
 });
 
+let settingsCache: {
+  value: { settings: Record<string, string>; rows: Array<{ setting_key: string; setting_value: string; description: string | null }> };
+  expiresAt: number;
+} | null = null;
+
 opsRouter.get('/settings', async (_req, res) => {
   const supa = getSupabaseAdmin();
   if (supa) {
+    if (settingsCache && settingsCache.expiresAt > Date.now()) {
+      res.json(settingsCache.value);
+      return;
+    }
     const rows = await supaSelectAll<{
       setting_key: string;
       setting_value: string;
@@ -2362,7 +2384,9 @@ opsRouter.get('/settings', async (_req, res) => {
     }>(supa, 'system_settings', 'setting_key', true);
     const settings: Record<string, string> = {};
     for (const r of rows) settings[r.setting_key] = r.setting_value;
-    res.json({ settings, rows });
+    const payload = { settings, rows };
+    settingsCache = { value: payload, expiresAt: Date.now() + 30_000 };
+    res.json(payload);
     return;
   }
 
@@ -2415,6 +2439,7 @@ opsRouter.put('/settings', requirePermission('settings', 'configure'), async (re
       newValue: updates,
       ipAddress: req.ip,
     });
+    settingsCache = null;
     res.json({ message: 'System settings saved.' });
     return;
   }

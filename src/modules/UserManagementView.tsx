@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { KeyRound, Plus, Shield, UserCheck, UserX, X } from 'lucide-react';
+import { AlertTriangle, KeyRound, Plus, RefreshCw, Shield, UserCheck, UserX, X } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { apiRequest } from '../lib/api';
 import { formatDateDDMMYYYY, formatDateTimeIST } from '../lib/format';
@@ -28,6 +28,8 @@ interface UserRow {
 export function UserManagementView() {
   const { masters, hasPermission, notify } = useAuth();
   const [tab, setTab] = useState<'users' | 'roles' | 'logins'>('users');
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [users, setUsers] = useState<UserRow[]>([]);
   const [rolesData, setRolesData] = useState<{
     roles: Array<{ id: string; code: string; name: string; description: string }>;
@@ -37,6 +39,9 @@ export function UserManagementView() {
   const [loginHistory, setLoginHistory] = useState<Array<Record<string, unknown>>>([]);
 
   const [showAddUser, setShowAddUser] = useState(false);
+  const [showAddRole, setShowAddRole] = useState(false);
+  const [savingPerms, setSavingPerms] = useState(false);
+  const [roleForm, setRoleForm] = useState({ code: '', name: '', description: '' });
   const [resetTarget, setResetTarget] = useState<UserRow | null>(null);
   const [resetForm, setResetForm] = useState({ new_password: '', confirm_password: '', password_change_required: true });
   const [selectedRoleId, setSelectedRoleId] = useState('');
@@ -58,26 +63,45 @@ export function UserManagementView() {
     account_expiry_date: '',
   });
 
-  async function loadAll() {
-    const [uRes, rRes, lRes] = await Promise.all([
-      apiRequest<{ users: UserRow[] }>('/api/users'),
-      apiRequest<typeof rolesData>('/api/users/roles'),
-      apiRequest<{ history: Array<Record<string, unknown>> }>('/api/users/login-history'),
-    ]);
-    setUsers(uRes.users);
-    setRolesData(rRes);
-    setLoginHistory(lRes.history);
-    if (!selectedRoleId && rRes.roles.length > 0) {
-      const firstId = rRes.roles[0].id;
-      setSelectedRoleId(firstId);
-      setRolePermSet(
-        new Set(rRes.rolePermissions.filter((rp) => rp.role_id === firstId).map((rp) => rp.permission_id))
-      );
+  async function loadAll(preferredRoleId?: string) {
+    setLoading(true);
+    setLoadError(null);
+    try {
+      const [uRes, rRes, lRes] = await Promise.allSettled([
+        apiRequest<{ users: UserRow[] }>('/api/users'),
+        apiRequest<typeof rolesData>('/api/users/roles'),
+        apiRequest<{ history: Array<Record<string, unknown>> }>('/api/users/login-history'),
+      ]);
+
+      const errs: string[] = [];
+      if (uRes.status === 'fulfilled') setUsers(uRes.value.users);
+      else errs.push(uRes.reason instanceof Error ? uRes.reason.message : 'Failed to load users');
+
+      if (rRes.status === 'fulfilled') {
+        setRolesData(rRes.value);
+        const activeRoleId = preferredRoleId || selectedRoleId || rRes.value.roles[0]?.id || '';
+        if (activeRoleId && rRes.value.roles.some((r) => r.id === activeRoleId)) {
+          setSelectedRoleId(activeRoleId);
+          setRolePermSet(
+            new Set(rRes.value.rolePermissions.filter((rp) => rp.role_id === activeRoleId).map((rp) => rp.permission_id))
+          );
+        }
+      } else {
+        errs.push(rRes.reason instanceof Error ? rRes.reason.message : 'Failed to load roles');
+      }
+
+      if (lRes.status === 'fulfilled') setLoginHistory(lRes.value.history);
+
+      if (errs.length > 0) {
+        setLoadError(errs[0]);
+      }
+    } finally {
+      setLoading(false);
     }
   }
 
   useEffect(() => {
-    loadAll();
+    void loadAll();
   }, []);
 
   function selectRole(roleId: string) {
@@ -162,15 +186,38 @@ export function UserManagementView() {
   }
 
   async function handleSaveRolePerms() {
+    if (!selectedRoleId) {
+      notify('error', 'No role selected. Please reload or create a role first.');
+      return;
+    }
+    setSavingPerms(true);
     try {
       await apiRequest(`/api/users/roles/${selectedRoleId}/permissions`, {
         method: 'PUT',
         body: JSON.stringify({ permissionIds: Array.from(rolePermSet) }),
       });
       notify('success', 'Role permissions updated.');
-      await loadAll();
+      await loadAll(selectedRoleId);
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'Failed to save permissions');
+    } finally {
+      setSavingPerms(false);
+    }
+  }
+
+  async function handleCreateRole(e: React.FormEvent) {
+    e.preventDefault();
+    try {
+      const created = await apiRequest<{ id: string; name: string }>('/api/users/roles', {
+        method: 'POST',
+        body: JSON.stringify(roleForm),
+      });
+      notify('success', `Role "${created.name}" created.`);
+      setShowAddRole(false);
+      setRoleForm({ code: '', name: '', description: '' });
+      await loadAll(created.id);
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'Failed to create role');
     }
   }
 
@@ -214,6 +261,24 @@ export function UserManagementView() {
           )}
         </div>
       </div>
+
+      {loadError && (
+        <div className="p-3.5 bg-red-50 border border-red-200 rounded-lg flex items-center justify-between gap-3 text-xs text-red-800">
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4 shrink-0 text-red-600" />
+            <span>
+              <strong>Unable to load User Governance data:</strong> {loadError}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => void loadAll()}
+            className="px-3 py-1.5 bg-white border border-red-200 rounded-md font-semibold text-red-700 hover:bg-red-100 inline-flex items-center gap-1.5 shrink-0"
+          >
+            <RefreshCw className="w-3.5 h-3.5" /> Retry
+          </button>
+        </div>
+      )}
 
       {tab === 'users' && (
         <div className="bg-white border border-slate-200 rounded-lg overflow-x-auto">
@@ -316,22 +381,38 @@ export function UserManagementView() {
               <select
                 value={selectedRoleId}
                 onChange={(e) => selectRole(e.target.value)}
-                className="px-3 py-2 text-xs font-semibold border border-slate-300 rounded-lg bg-white"
+                disabled={rolesData.roles.length === 0}
+                className="px-3 py-2 text-xs font-semibold border border-slate-300 rounded-lg bg-white min-w-[220px]"
               >
-                {rolesData.roles.map((r) => (
-                  <option key={r.id} value={r.id}>
-                    {r.name}
-                  </option>
-                ))}
+                {rolesData.roles.length === 0 ? (
+                  <option value="">{loading ? 'Loading roles...' : 'No roles loaded'}</option>
+                ) : (
+                  rolesData.roles.map((r) => (
+                    <option key={r.id} value={r.id}>
+                      {r.name}
+                    </option>
+                  ))
+                )}
               </select>
             </div>
             {hasPermission('users', 'configure') && (
-              <button
-                onClick={handleSaveRolePerms}
-                className="px-4 py-2 text-xs font-semibold bg-[#0D9488] text-white rounded-lg"
-              >
-                Save Permission Matrix
-              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowAddRole(true)}
+                  className="px-3.5 py-2 text-xs font-semibold border border-[#0F2342] text-[#0F2342] hover:bg-slate-50 rounded-lg inline-flex items-center gap-1.5"
+                >
+                  <Plus className="w-3.5 h-3.5" /> Add New Role
+                </button>
+                <button
+                  type="button"
+                  disabled={!selectedRoleId || savingPerms}
+                  onClick={handleSaveRolePerms}
+                  className="px-4 py-2 text-xs font-semibold bg-[#0D9488] hover:bg-[#0F766E] text-white rounded-lg disabled:opacity-50"
+                >
+                  {savingPerms ? 'Saving...' : 'Save Permission Matrix'}
+                </button>
+              </div>
             )}
           </div>
           <div className="overflow-x-auto">
@@ -619,6 +700,60 @@ export function UserManagementView() {
                 </button>
                 <button type="submit" className="px-4 py-2 bg-[#0F2342] text-white font-semibold rounded-lg">
                   Reset Password
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* ADD NEW ROLE MODAL */}
+      {showAddRole && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4">
+          <div className="bg-white border border-slate-200 rounded-xl max-w-md w-full p-6">
+            <div className="flex justify-between items-center mb-4">
+              <h3 className="text-base font-bold text-[#0F2342]">Create Custom Hospital Role</h3>
+              <button type="button" onClick={() => setShowAddRole(false)}>
+                <X className="w-5 h-5 text-slate-400" />
+              </button>
+            </div>
+            <form onSubmit={handleCreateRole} className="space-y-3 text-xs">
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1">Role Code *</label>
+                <input
+                  required
+                  placeholder="e.g. OT_INCHARGE"
+                  value={roleForm.code}
+                  onChange={(e) => setRoleForm({ ...roleForm, code: e.target.value.toUpperCase() })}
+                  className="w-full px-3 py-2 border border-slate-300 rounded-lg font-mono"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1">Role Name *</label>
+                <input
+                  required
+                  placeholder="e.g. Operation Theatre In-Charge"
+                  value={roleForm.name}
+                  onChange={(e) => setRoleForm({ ...roleForm, name: e.target.value })}
+                  className="w-full px-3 py-2 border border-slate-300 rounded-lg"
+                />
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1">Description</label>
+                <textarea
+                  rows={2}
+                  placeholder="Scope of responsibility inside hospital..."
+                  value={roleForm.description}
+                  onChange={(e) => setRoleForm({ ...roleForm, description: e.target.value })}
+                  className="w-full px-3 py-2 border border-slate-300 rounded-lg"
+                />
+              </div>
+              <div className="flex justify-end gap-2 pt-3 border-t border-slate-200">
+                <button type="button" onClick={() => setShowAddRole(false)} className="px-4 py-2 border rounded-lg">
+                  Cancel
+                </button>
+                <button type="submit" className="px-4 py-2 bg-[#0D9488] text-white font-semibold rounded-lg">
+                  Create Role
                 </button>
               </div>
             </form>

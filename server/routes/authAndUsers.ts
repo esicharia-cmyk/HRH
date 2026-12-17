@@ -4,6 +4,8 @@ import { z } from 'zod';
 import {
   type AuthenticatedRequest,
   hashPassword,
+  invalidateRbacCache,
+  invalidateUserAuthCache,
   loadUserWithPermissions,
   requireAuth,
   requirePermission,
@@ -530,6 +532,7 @@ authRouter.post('/change-password', requireAuth, async (req: AuthenticatedReques
       ipAddress: req.ip,
     });
 
+    invalidateUserAuthCache(req.user!.id);
     const updated = await loadUserWithPermissions(req.user!.id);
     res.json({ message: 'Password updated successfully.', user: updated });
     return;
@@ -845,6 +848,7 @@ usersRouter.patch('/:id', requirePermission('users', 'edit'), async (req: Authen
       return;
     }
 
+    invalidateUserAuthCache(id);
     await supaWriteAuditLog(supa, {
       userId: req.user!.id,
       username: req.user!.username,
@@ -949,6 +953,7 @@ usersRouter.post('/:id/reset-password', requirePermission('users', 'edit'), asyn
       .update({ password_change_required: parsed.data.password_change_required, updated_at: nowIsoIst() })
       .eq('id', id);
 
+    invalidateUserAuthCache(id);
     await supaWriteAuditLog(supa, {
       userId: req.user!.id,
       username: req.user!.username,
@@ -1018,11 +1023,20 @@ usersRouter.get('/login-history', requirePermission('users', 'view'), async (_re
 usersRouter.get('/roles', requirePermission('users', 'view'), async (_req, res) => {
   const supa = getSupabaseAdmin();
   if (supa) {
-    const [roles, permissions, rpRows] = await Promise.all([
+    let [roles, permissions, rpRows] = await Promise.all([
       supaSelectAll<Record<string, unknown>>(supa, 'roles', 'name', true),
       supaSelectAll<Record<string, unknown>>(supa, 'permissions', 'module', true),
       supa.from('role_permissions').select('role_id, permission_id').eq('granted', true),
     ]);
+    if (roles.length === 0 || permissions.length === 0) {
+      await supaEnsureBaseSeeds(supa);
+      [roles, permissions, rpRows] = await Promise.all([
+        supaSelectAll<Record<string, unknown>>(supa, 'roles', 'name', true),
+        supaSelectAll<Record<string, unknown>>(supa, 'permissions', 'module', true),
+        supa.from('role_permissions').select('role_id, permission_id').eq('granted', true),
+      ]);
+      invalidateRbacCache();
+    }
     res.json({ roles, permissions, rolePermissions: rpRows.data || [] });
     return;
   }
@@ -1031,6 +1045,91 @@ usersRouter.get('/roles', requirePermission('users', 'view'), async (_req, res) 
   const perms = db.prepare('SELECT * FROM permissions ORDER BY module, action').all();
   const rolePerms = db.prepare('SELECT role_id, permission_id FROM role_permissions WHERE granted = 1').all();
   res.json({ roles, permissions: perms, rolePermissions: rolePerms });
+});
+
+const createRoleSchema = z.object({
+  code: z.string().trim().min(2).max(40),
+  name: z.string().trim().min(2).max(80),
+  description: z.string().trim().max(240).optional().nullable(),
+});
+
+usersRouter.post('/roles', requirePermission('users', 'configure'), async (req: AuthenticatedRequest, res) => {
+  const parsed = createRoleSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Role code and name are required.' });
+    return;
+  }
+  const code = parsed.data.code
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9_]+/g, '_');
+  const name = parsed.data.name.trim();
+  const description = parsed.data.description?.trim() || null;
+  const roleId = crypto.randomUUID();
+
+  const supa = getSupabaseAdmin();
+  if (supa) {
+    const { data: dup } = await supa
+      .from('roles')
+      .select('id')
+      .or(`code.eq.${code},name.ilike.${name}`)
+      .limit(1);
+    if ((dup || []).length > 0) {
+      res.status(409).json({ error: 'A role with this code or name already exists.' });
+      return;
+    }
+
+    const { error } = await supa.from('roles').insert({
+      id: roleId,
+      code,
+      name,
+      description,
+      is_system: false,
+      is_active: true,
+    });
+    if (error) {
+      res.status(400).json({ error: error.message });
+      return;
+    }
+
+    invalidateRbacCache();
+    await supaWriteAuditLog(supa, {
+      userId: req.user!.id,
+      username: req.user!.username,
+      action: 'ROLE_CREATED',
+      module: 'Role Management',
+      recordId: roleId,
+      newValue: { code, name, description },
+      ipAddress: req.ip,
+    });
+    res.status(201).json({ id: roleId, code, name, description, message: 'Role created successfully.' });
+    return;
+  }
+
+  const dup = db
+    .prepare('SELECT id FROM roles WHERE upper(code) = ? OR lower(name) = lower(?)')
+    .get(code, name);
+  if (dup) {
+    res.status(409).json({ error: 'A role with this code or name already exists.' });
+    return;
+  }
+
+  db.prepare('INSERT INTO roles (id, code, name, description, is_system, is_active) VALUES (?, ?, ?, ?, 0, 1)').run(
+    roleId,
+    code,
+    name,
+    description
+  );
+  writeAuditLog({
+    userId: req.user!.id,
+    username: req.user!.username,
+    action: 'ROLE_CREATED',
+    module: 'Role Management',
+    recordId: roleId,
+    newValue: { code, name, description },
+    ipAddress: req.ip,
+  });
+  res.status(201).json({ id: roleId, code, name, description, message: 'Role created successfully.' });
 });
 
 usersRouter.put('/roles/:roleId/permissions', requirePermission('users', 'configure'), async (req: AuthenticatedRequest, res) => {
@@ -1058,6 +1157,7 @@ usersRouter.put('/roles/:roleId/permissions', requirePermission('users', 'config
         return;
       }
     }
+    invalidateRbacCache();
     await supaWriteAuditLog(supa, {
       userId: req.user!.id,
       username: req.user!.username,

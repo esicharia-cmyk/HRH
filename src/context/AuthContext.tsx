@@ -112,8 +112,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     if (!user) return;
     const timer = setInterval(() => {
-      refreshNotificationsCount();
-    }, 30000);
+      if (!document.hidden) {
+        void refreshNotificationsCount();
+      }
+    }, 60_000);
     return () => clearInterval(timer);
   }, [user, refreshNotificationsCount]);
 
