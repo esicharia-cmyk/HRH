@@ -1,0 +1,187 @@
+import crypto from 'node:crypto';
+import type { NextFunction, Request, Response } from 'express';
+import { db } from './db.ts';
+
+const EPHEMERAL_SECRET = crypto.randomBytes(32).toString('hex');
+
+function getSigningSecret(): string {
+  return process.env.SESSION_SECRET || EPHEMERAL_SECRET;
+}
+
+export function hashPassword(password: string): string {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
+  return `${salt}:${derived}`;
+}
+
+export function verifyPassword(password: string, stored: string): boolean {
+  const parts = stored.split(':');
+  if (parts.length !== 2) return false;
+  const [salt, originalHex] = parts;
+  const derived = crypto.scryptSync(password, salt, 64);
+  const original = Buffer.from(originalHex, 'hex');
+  if (derived.length !== original.length) return false;
+  return crypto.timingSafeEqual(derived, original);
+}
+
+export interface TokenPayload {
+  userId: string;
+  username: string;
+  roleId: string;
+  roleName: string;
+  exp: number;
+}
+
+export function signToken(payload: Omit<TokenPayload, 'exp'>, ttlSeconds = 12 * 3600): string {
+  const fullPayload: TokenPayload = {
+    ...payload,
+    exp: Math.floor(Date.now() / 1000) + ttlSeconds,
+  };
+  const encoded = Buffer.from(JSON.stringify(fullPayload)).toString('base64url');
+  const sig = crypto.createHmac('sha256', getSigningSecret()).update(encoded).digest('base64url');
+  return `${encoded}.${sig}`;
+}
+
+export function verifyToken(token: string): TokenPayload | null {
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [encoded, sig] = parts;
+  const expected = crypto.createHmac('sha256', getSigningSecret()).update(encoded).digest('base64url');
+  const sigBuf = Buffer.from(sig);
+  const expBuf = Buffer.from(expected);
+  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as TokenPayload;
+    if (parsed.exp < Math.floor(Date.now() / 1000)) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export interface AuthenticatedUser {
+  id: string;
+  employee_id: string;
+  employee_name: string;
+  username: string;
+  email: string;
+  mobile_number: string | null;
+  department_id: string | null;
+  department_name: string | null;
+  designation_id: string | null;
+  designation_name: string | null;
+  role_id: string;
+  role_code: string;
+  role_name: string;
+  account_status: string;
+  password_change_required: boolean;
+  permissions: Record<string, string[]>;
+}
+
+export interface AuthenticatedRequest extends Request {
+  user?: AuthenticatedUser;
+}
+
+export function loadUserWithPermissions(userId: string): AuthenticatedUser | null {
+  const row = db
+    .prepare(
+      `SELECT p.id, p.employee_id, p.employee_name, p.username, p.email, p.mobile_number,
+              p.department_id, d.name AS department_name,
+              p.designation_id, des.name AS designation_name,
+              p.role_id, r.code AS role_code, r.name AS role_name,
+              p.account_status, p.password_change_required, p.account_expiry_date
+       FROM profiles p
+       JOIN roles r ON r.id = p.role_id
+       LEFT JOIN departments d ON d.id = p.department_id
+       LEFT JOIN designations des ON des.id = p.designation_id
+       WHERE p.id = ?`
+    )
+    .get(userId) as Record<string, unknown> | undefined;
+
+  if (!row) return null;
+  if (row.account_status !== 'Active') return null;
+
+  if (row.account_expiry_date) {
+    const todayIst = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+    if (String(row.account_expiry_date) < todayIst) return null;
+  }
+
+  const permRows = db
+    .prepare(
+      `SELECT perm.module, perm.action
+       FROM role_permissions rp
+       JOIN permissions perm ON perm.id = rp.permission_id
+       WHERE rp.role_id = ? AND rp.granted = 1`
+    )
+    .all(String(row.role_id)) as Array<{ module: string; action: string }>;
+
+  const permissions: Record<string, string[]> = {};
+  for (const pr of permRows) {
+    if (!permissions[pr.module]) permissions[pr.module] = [];
+    permissions[pr.module].push(pr.action);
+  }
+
+  return {
+    id: String(row.id),
+    employee_id: String(row.employee_id),
+    employee_name: String(row.employee_name),
+    username: String(row.username),
+    email: String(row.email),
+    mobile_number: row.mobile_number ? String(row.mobile_number) : null,
+    department_id: row.department_id ? String(row.department_id) : null,
+    department_name: row.department_name ? String(row.department_name) : null,
+    designation_id: row.designation_id ? String(row.designation_id) : null,
+    designation_name: row.designation_name ? String(row.designation_name) : null,
+    role_id: String(row.role_id),
+    role_code: String(row.role_code),
+    role_name: String(row.role_name),
+    account_status: String(row.account_status),
+    password_change_required: Number(row.password_change_required) === 1,
+    permissions,
+  };
+}
+
+export function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    res.status(401).json({ error: 'Authentication required.' });
+    return;
+  }
+  const token = authHeader.slice(7).trim();
+  const payload = verifyToken(token);
+  if (!payload) {
+    res.status(401).json({ error: 'Session expired or invalid.' });
+    return;
+  }
+  const user = loadUserWithPermissions(payload.userId);
+  if (!user) {
+    res.status(401).json({ error: 'Account inactive, expired, or unavailable.' });
+    return;
+  }
+  req.user = user;
+  next();
+}
+
+export function hasPermission(user: AuthenticatedUser, module: string, action: string): boolean {
+  if (user.role_code === 'SUPER_ADMIN') return true;
+  const actions = user.permissions[module];
+  return Array.isArray(actions) && actions.includes(action);
+}
+
+export function requirePermission(module: string, action: string) {
+  return (req: AuthenticatedRequest, res: Response, next: NextFunction): void => {
+    if (!req.user) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    if (!hasPermission(req.user, module, action)) {
+      res.status(403).json({
+        error: `Access denied: ${req.user.role_name} does not have '${action}' permission on '${module}'.`,
+      });
+      return;
+    }
+    next();
+  };
+}

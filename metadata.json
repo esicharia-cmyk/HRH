@@ -1,0 +1,8 @@
+{
+  "name": "Haria L G Rotary Hospital — HAM-GPMS",
+  "description": "Hospital Asset & Gate Pass Management System (HAM-GPMS) for Haria L G Rotary Hospital with full asset registry, inward/outward gate passes, partial return reconciliation, multi-level approvals, security gate verification, dynamic masters, and audit trail.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
