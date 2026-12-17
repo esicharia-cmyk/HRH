@@ -4,7 +4,7 @@ import { apiRequest } from '../lib/api';
 import { useAuth } from '../context/AuthContext';
 import type { UserProfile } from '../types/ham';
 
-const HOSPITAL_LOGO = '/src/assets/images/hospital_logo_crest_1797498775450.jpg';
+const HOSPITAL_LOGO = '/assets/aistudio/images__1__8fb03729.jfif';
 
 export function AuthScreen() {
   const { loginWithToken, notify } = useAuth();
@@ -97,8 +97,8 @@ export function AuthScreen() {
           <div className="flex items-center gap-4 mb-10">
             <img
               src={HOSPITAL_LOGO}
-              alt="Haria L G Rotary Hospital Crest"
-              className="w-14 h-14 rounded-lg object-cover bg-white p-1"
+              alt="Haria L G Rotary Hospital Logo"
+              className="w-16 h-14 rounded-lg object-contain bg-white p-1.5"
             />
             <div>
               <p className="text-xs font-medium tracking-wider text-[#5EEAD4]">HARIA L G ROTARY HOSPITAL</p>

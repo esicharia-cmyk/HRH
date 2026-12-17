@@ -400,7 +400,20 @@ gatePassesRouter.post('/outward', requirePermission('outward', 'create'), async 
       supaSelectAll<Record<string, unknown>>(supa, 'roles'),
     ]);
     const roleM = indexBy(roles);
-    const activeWf = workflows.find((w) => w.movement_type === 'Outward' && w.is_active !== false);
+    const itemCategoryIds = new Set(d.items.map((it) => it.asset_category_id).filter(Boolean) as string[]);
+    const matchingWorkflows = workflows
+      .filter((w) => {
+        if (w.movement_type !== 'Outward' || w.is_active === false) return false;
+        if (w.department_id && String(w.department_id) !== d.requesting_department_id) return false;
+        if (w.asset_category_id && !itemCategoryIds.has(String(w.asset_category_id))) return false;
+        return true;
+      })
+      .sort((a, b) => {
+        const score = (w: Record<string, unknown>) =>
+          (w.department_id ? 2 : 0) + (w.asset_category_id ? 1 : 0);
+        return score(b) - score(a);
+      });
+    const activeWf = matchingWorkflows[0];
     const wfSteps = activeWf
       ? steps
           .filter((s) => String(s.workflow_id) === String(activeWf.id) && s.is_active !== false)
@@ -512,16 +525,33 @@ gatePassesRouter.post('/outward', requirePermission('outward', 'create'), async 
       );
     }
 
-    const steps = db
-      .prepare(
-        `SELECT s.sequence_number, r.name AS role_name
-         FROM approval_workflows w
-         JOIN approval_steps s ON s.workflow_id = w.id
-         JOIN roles r ON r.id = s.approver_role_id
-         WHERE w.movement_type = 'Outward' AND w.is_active = 1 AND s.is_active = 1
-         ORDER BY s.sequence_number ASC`
-      )
-      .all() as Array<{ sequence_number: number; role_name: string }>;
+    const itemCategoryIds = new Set(d.items.map((it) => it.asset_category_id).filter(Boolean) as string[]);
+    const allOutWfs = db
+      .prepare("SELECT * FROM approval_workflows WHERE movement_type = 'Outward' AND is_active = 1")
+      .all() as Array<Record<string, unknown>>;
+    const matchedWf = allOutWfs
+      .filter((w) => {
+        if (w.department_id && String(w.department_id) !== d.requesting_department_id) return false;
+        if (w.asset_category_id && !itemCategoryIds.has(String(w.asset_category_id))) return false;
+        return true;
+      })
+      .sort((a, b) => {
+        const score = (w: Record<string, unknown>) =>
+          (w.department_id ? 2 : 0) + (w.asset_category_id ? 1 : 0);
+        return score(b) - score(a);
+      })[0];
+
+    const steps = matchedWf
+      ? (db
+          .prepare(
+            `SELECT s.sequence_number, r.name AS role_name
+             FROM approval_steps s
+             JOIN roles r ON r.id = s.approver_role_id
+             WHERE s.workflow_id = ? AND s.is_active = 1
+             ORDER BY s.sequence_number ASC`
+          )
+          .all(String(matchedWf.id)) as Array<{ sequence_number: number; role_name: string }>)
+      : [];
 
     const approvalSteps =
       steps.length > 0

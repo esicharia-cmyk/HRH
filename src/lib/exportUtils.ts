@@ -107,21 +107,68 @@ export function exportToCSV(
   );
 }
 
-export function exportTableToPDF(
+const HOSPITAL_LOGO_URL = '/assets/aistudio/images__1__8fb03729.jfif';
+let cachedLogoPngDataUrl: string | null = null;
+
+async function loadHospitalLogoDataUrl(): Promise<string | null> {
+  if (cachedLogoPngDataUrl) return cachedLogoPngDataUrl;
+  if (typeof window === 'undefined' || typeof Image === 'undefined') return null;
+  try {
+    const dataUrl = await new Promise<string | null>((resolve) => {
+      const img = new Image();
+      img.crossOrigin = 'anonymous';
+      img.onload = () => {
+        try {
+          const canvas = document.createElement('canvas');
+          canvas.width = img.naturalWidth || 200;
+          canvas.height = img.naturalHeight || 200;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) {
+            resolve(null);
+            return;
+          }
+          ctx.fillStyle = '#ffffff';
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
+          ctx.drawImage(img, 0, 0);
+          resolve(canvas.toDataURL('image/png'));
+        } catch {
+          resolve(null);
+        }
+      };
+      img.onerror = () => resolve(null);
+      img.src = HOSPITAL_LOGO_URL;
+    });
+    if (dataUrl) cachedLogoPngDataUrl = dataUrl;
+    return dataUrl;
+  } catch {
+    return null;
+  }
+}
+
+export async function exportTableToPDF(
   filename: string,
   title: string,
   subtitle: string,
   columns: Array<{ header: string; key: string }>,
   rows: Array<Record<string, unknown>>
-): void {
+): Promise<void> {
+  const logoDataUrl = await loadHospitalLogoDataUrl();
   const doc = new jsPDF({ orientation: columns.length > 6 ? 'landscape' : 'portrait', unit: 'pt', format: 'a4' });
   doc.setFillColor(15, 35, 66);
   doc.rect(0, 0, doc.internal.pageSize.getWidth(), 64, 'F');
+
+  const textStartX = logoDataUrl ? 84 : 32;
+  if (logoDataUrl) {
+    doc.setFillColor(255, 255, 255);
+    doc.roundedRect(28, 12, 44, 40, 4, 4, 'F');
+    doc.addImage(logoDataUrl, 'PNG', 30, 14, 40, 36);
+  }
+
   doc.setTextColor(255, 255, 255);
   doc.setFontSize(14);
-  doc.text('HARIA L G ROTARY HOSPITAL — HAM-GPMS', 32, 26);
+  doc.text('HARIA L G ROTARY HOSPITAL — HAM-GPMS', textStartX, 26);
   doc.setFontSize(10);
-  doc.text(`${title}   |   ${subtitle}   |   Generated: ${formatDateDDMMYYYY(new Date().toISOString())}`, 32, 46);
+  doc.text(`${title}   |   ${subtitle}   |   Generated: ${formatDateDDMMYYYY(new Date().toISOString())}`, textStartX, 46);
 
   autoTable(doc, {
     startY: 80,
@@ -157,20 +204,27 @@ export async function generateGatePassPDF(params: {
     condition?: string | null;
   }>;
 }): Promise<void> {
+  const logoDataUrl = await loadHospitalLogoDataUrl();
   const doc = new jsPDF({ orientation: 'portrait', unit: 'pt', format: 'a4' });
   const pageWidth = doc.internal.pageSize.getWidth();
 
   // Header band
   doc.setFillColor(15, 35, 66);
   doc.rect(0, 0, pageWidth, 82, 'F');
+  const textStartX = logoDataUrl ? 96 : 36;
+  if (logoDataUrl) {
+    doc.setFillColor(255, 255, 255);
+    doc.roundedRect(32, 14, 52, 52, 4, 4, 'F');
+    doc.addImage(logoDataUrl, 'PNG', 34, 16, 48, 48);
+  }
   doc.setTextColor(255, 255, 255);
   doc.setFontSize(16);
-  doc.text('HARIA L G ROTARY HOSPITAL', 36, 30);
+  doc.text('HARIA L G ROTARY HOSPITAL', textStartX, 30);
   doc.setFontSize(10);
-  doc.text('GIDC Industrial Area, Vapi, Gujarat · Hospital Asset & Gate Pass Management (HAM-GPMS)', 36, 48);
+  doc.text('GIDC Industrial Area, Vapi, Gujarat · Hospital Asset & Gate Pass Management (HAM-GPMS)', textStartX, 48);
   doc.setFontSize(12);
   doc.setTextColor(94, 234, 212);
-  doc.text(`${params.type} GATE PASS — ${params.passNumber}`, 36, 68);
+  doc.text(`${params.type} GATE PASS — ${params.passNumber}`, textStartX, 68);
 
   // QR Code on top right
   const qrDataUrl = await QRCode.toDataURL(

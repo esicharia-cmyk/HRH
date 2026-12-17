@@ -196,6 +196,213 @@ opsRouter.post('/workflows', requirePermission('masters', 'configure'), async (r
   res.status(201).json({ id: wfId });
 });
 
+const workflowStepInputSchema = z.object({
+  approver_role_id: z.string().min(1),
+  approver_department_id: z.string().optional().nullable(),
+  sequence_number: z.number().int().min(1),
+  is_mandatory: z.boolean().default(true),
+});
+
+opsRouter.put('/workflows/:id', requirePermission('masters', 'configure'), async (req: AuthenticatedRequest, res) => {
+  const { id } = req.params;
+  const schema = z.object({
+    workflow_name: z.string().min(2),
+    movement_type: z.enum(['Outward', 'Inward', 'Transfer', 'Repair']),
+    department_id: z.string().optional().nullable(),
+    asset_category_id: z.string().optional().nullable(),
+    is_active: z.boolean().optional(),
+    steps: z.array(workflowStepInputSchema).min(1),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid workflow configuration.' });
+    return;
+  }
+  const d = parsed.data;
+  const normalizedSteps = d.steps.map((s, idx) => ({
+    ...s,
+    sequence_number: idx + 1,
+  }));
+
+  const supa = getSupabaseAdmin();
+  if (supa) {
+    const { data: existing } = await supa.from('approval_workflows').select('*').eq('id', id).maybeSingle();
+    if (!existing) {
+      res.status(404).json({ error: 'Approval workflow not found.' });
+      return;
+    }
+
+    const patch: Record<string, unknown> = {
+      workflow_name: d.workflow_name,
+      movement_type: d.movement_type,
+      department_id: d.department_id || null,
+      asset_category_id: d.asset_category_id || null,
+      updated_at: nowIsoIst(),
+    };
+    if (d.is_active !== undefined) patch.is_active = d.is_active;
+
+    const { error: wfErr } = await supa.from('approval_workflows').update(patch).eq('id', id);
+    if (wfErr) {
+      res.status(500).json({ error: wfErr.message });
+      return;
+    }
+
+    const { error: delErr } = await supa.from('approval_steps').delete().eq('workflow_id', id);
+    if (delErr) {
+      res.status(500).json({ error: delErr.message });
+      return;
+    }
+
+    const { error: stErr } = await supa.from('approval_steps').insert(
+      normalizedSteps.map((s) => ({
+        id: crypto.randomUUID(),
+        workflow_id: id,
+        approval_level: s.sequence_number,
+        approver_role_id: s.approver_role_id,
+        approver_department_id: s.approver_department_id || null,
+        sequence_number: s.sequence_number,
+        is_mandatory: s.is_mandatory,
+        is_active: true,
+      }))
+    );
+    if (stErr) {
+      res.status(500).json({ error: stErr.message });
+      return;
+    }
+
+    await supaWriteAuditLog(supa, {
+      userId: req.user!.id,
+      username: req.user!.username,
+      action: 'APPROVAL_WORKFLOW_UPDATED',
+      module: 'Approval Workflows',
+      recordId: id,
+      previousValue: existing,
+      newValue: { ...d, steps: normalizedSteps },
+      ipAddress: req.ip,
+    });
+    res.json({ id, message: 'Approval workflow updated.' });
+    return;
+  }
+
+  const existing = db.prepare('SELECT * FROM approval_workflows WHERE id = ?').get(id);
+  if (!existing) {
+    res.status(404).json({ error: 'Approval workflow not found.' });
+    return;
+  }
+
+  db.exec('BEGIN');
+  try {
+    db.prepare(
+      `UPDATE approval_workflows
+       SET workflow_name = ?, department_id = ?, asset_category_id = ?, movement_type = ?,
+           is_active = COALESCE(?, is_active), updated_at = ?
+       WHERE id = ?`
+    ).run(
+      d.workflow_name,
+      d.department_id || null,
+      d.asset_category_id || null,
+      d.movement_type,
+      d.is_active !== undefined ? (d.is_active ? 1 : 0) : null,
+      nowIsoIst(),
+      id
+    );
+
+    db.prepare('DELETE FROM approval_steps WHERE workflow_id = ?').run(id);
+    const insStep = db.prepare(
+      `INSERT INTO approval_steps (id, workflow_id, approval_level, approver_role_id, approver_department_id, sequence_number, is_mandatory)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`
+    );
+    for (const s of normalizedSteps) {
+      insStep.run(
+        crypto.randomUUID(),
+        id,
+        s.sequence_number,
+        s.approver_role_id,
+        s.approver_department_id || null,
+        s.sequence_number,
+        s.is_mandatory ? 1 : 0
+      );
+    }
+
+    writeAuditLog({
+      userId: req.user!.id,
+      username: req.user!.username,
+      action: 'APPROVAL_WORKFLOW_UPDATED',
+      module: 'Approval Workflows',
+      recordId: id,
+      previousValue: existing,
+      newValue: { ...d, steps: normalizedSteps },
+      ipAddress: req.ip,
+    });
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to update workflow.' });
+    return;
+  }
+  res.json({ id, message: 'Approval workflow updated.' });
+});
+
+opsRouter.patch('/workflows/:id/status', requirePermission('masters', 'configure'), async (req: AuthenticatedRequest, res) => {
+  const { id } = req.params;
+  const parsed = z.object({ is_active: z.boolean() }).safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'is_active boolean is required.' });
+    return;
+  }
+
+  const supa = getSupabaseAdmin();
+  if (supa) {
+    const { data: existing } = await supa.from('approval_workflows').select('id, workflow_name, is_active').eq('id', id).maybeSingle();
+    if (!existing) {
+      res.status(404).json({ error: 'Approval workflow not found.' });
+      return;
+    }
+    const { error } = await supa
+      .from('approval_workflows')
+      .update({ is_active: parsed.data.is_active, updated_at: nowIsoIst() })
+      .eq('id', id);
+    if (error) {
+      res.status(500).json({ error: error.message });
+      return;
+    }
+    await supaWriteAuditLog(supa, {
+      userId: req.user!.id,
+      username: req.user!.username,
+      action: parsed.data.is_active ? 'APPROVAL_WORKFLOW_ACTIVATED' : 'APPROVAL_WORKFLOW_DEACTIVATED',
+      module: 'Approval Workflows',
+      recordId: id,
+      previousValue: existing,
+      newValue: { is_active: parsed.data.is_active },
+      ipAddress: req.ip,
+    });
+    res.json({ id, is_active: parsed.data.is_active });
+    return;
+  }
+
+  const existing = db.prepare('SELECT id, workflow_name, is_active FROM approval_workflows WHERE id = ?').get(id);
+  if (!existing) {
+    res.status(404).json({ error: 'Approval workflow not found.' });
+    return;
+  }
+  db.prepare('UPDATE approval_workflows SET is_active = ?, updated_at = ? WHERE id = ?').run(
+    parsed.data.is_active ? 1 : 0,
+    nowIsoIst(),
+    id
+  );
+  writeAuditLog({
+    userId: req.user!.id,
+    username: req.user!.username,
+    action: parsed.data.is_active ? 'APPROVAL_WORKFLOW_ACTIVATED' : 'APPROVAL_WORKFLOW_DEACTIVATED',
+    module: 'Approval Workflows',
+    recordId: id,
+    previousValue: existing,
+    newValue: { is_active: parsed.data.is_active },
+    ipAddress: req.ip,
+  });
+  res.json({ id, is_active: parsed.data.is_active });
+});
+
 opsRouter.get('/approvals/queue', requirePermission('approvals', 'view'), async (_req, res) => {
   const supa = getSupabaseAdmin();
   if (supa) {

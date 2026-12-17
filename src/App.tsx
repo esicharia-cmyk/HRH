@@ -36,7 +36,7 @@ import { ReportsView } from './modules/ReportsView';
 import { AuditTrailView, NotificationsView, SystemSettingsView } from './modules/AuditNotificationsSettingsView';
 import { formatDateDDMMYYYY, todayISTInputDate } from './lib/format';
 
-const HOSPITAL_LOGO = '/src/assets/images/hospital_logo_crest_1797498775450.jpg';
+const HOSPITAL_LOGO = '/assets/aistudio/images__1__8fb03729.jfif';
 
 function WorkspaceShell() {
   const { user, settings, unreadNotifications, toasts, dismissToast, logout, hasPermission } = useAuth();
@@ -103,7 +103,7 @@ function WorkspaceShell() {
       >
         <div className="px-4 py-4 border-b border-white/10 flex items-center justify-between">
           <div className="flex items-center gap-3 min-w-0">
-            <img src={HOSPITAL_LOGO} alt="Hospital Crest" className="w-9 h-9 rounded-md bg-white p-0.5 shrink-0" />
+            <img src={HOSPITAL_LOGO} alt="Haria L G Rotary Hospital Logo" className="w-10 h-9 rounded-md bg-white object-contain p-0.5 shrink-0" />
             <div className="min-w-0">
               <div className="text-sm font-bold tracking-tight text-white truncate">
                 {settings.app_name || 'HAM-GPMS'}
@@ -164,10 +164,17 @@ function WorkspaceShell() {
             >
               <Menu className="w-5 h-5" />
             </button>
-            <div className="hidden sm:flex items-center gap-2 text-xs text-slate-500 whitespace-nowrap">
-              <span className="font-bold text-[#0F2342]">{settings.hospital_name || 'Haria L G Rotary Hospital'}</span>
-              <span aria-hidden="true">·</span>
-              <span className="font-mono tabular-nums">{formatDateDDMMYYYY(todayISTInputDate())}</span>
+            <div className="flex items-center gap-2 text-xs text-slate-500 whitespace-nowrap">
+              <img
+                src={HOSPITAL_LOGO}
+                alt="Haria L G Rotary Hospital"
+                className="w-8 h-7 rounded border border-slate-200 bg-white object-contain p-0.5 shrink-0"
+              />
+              <span className="hidden sm:inline font-bold text-[#0F2342]">
+                {settings.hospital_name || 'Haria L G Rotary Hospital'}
+              </span>
+              <span className="hidden sm:inline" aria-hidden="true">·</span>
+              <span className="hidden sm:inline font-mono tabular-nums">{formatDateDDMMYYYY(todayISTInputDate())}</span>
             </div>
           </div>
 
