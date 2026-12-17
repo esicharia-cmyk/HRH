@@ -34,6 +34,8 @@ export function GatePassesView({ mode }: { mode: 'outward' | 'inward' | 'returns
   // Modals
   const [showOutwardModal, setShowOutwardModal] = useState(false);
   const [showInwardModal, setShowInwardModal] = useState(false);
+  const [submittingOutward, setSubmittingOutward] = useState(false);
+  const [submittingInward, setSubmittingInward] = useState(false);
   const [outwardDetail, setOutwardDetail] = useState<{
     pass: OutwardPass;
     items: OutwardPassItem[];
@@ -190,8 +192,8 @@ export function GatePassesView({ mode }: { mode: 'outward' | 'inward' | 'returns
                 remarks: '',
               }))
             : base.items;
-      } catch {
-        // fallback to blank
+      } catch (err) {
+        notify('error', err instanceof Error ? err.message : 'Failed to load outward gate pass details');
       }
     }
 
@@ -221,32 +223,42 @@ export function GatePassesView({ mode }: { mode: 'outward' | 'inward' | 'returns
       }));
       return;
     }
-    const detail = await apiRequest<{ pass: OutwardPass; items: OutwardPassItem[] }>(
-      `/api/gate-passes/outward/${outId}`
-    );
-    const pendingItems = detail.items.filter((it) => Number(it.quantity_pending) > 0);
-    setInForm((prev) => ({
-      ...prev,
-      reference_outward_pass_id: outId,
-      vendor_id: detail.pass.vendor_id || prev.vendor_id,
-      receiving_department_id: detail.pass.requesting_department_id || prev.receiving_department_id,
-      items: pendingItems.map((it) => ({
-        outward_item_id: it.id,
-        asset_id: it.asset_id || '',
-        asset_name: it.asset_name,
-        serial_number: it.serial_number || '',
-        pending_max: Number(it.quantity_pending),
-        quantity_received: Number(it.quantity_pending),
-        quantity_accepted: Number(it.quantity_pending),
-        quantity_rejected: 0,
-        condition_on_return: 'Good',
-        remarks: '',
-      })),
-    }));
+    try {
+      const detail = await apiRequest<{ pass: OutwardPass; items: OutwardPassItem[] }>(
+        `/api/gate-passes/outward/${outId}`
+      );
+      const pendingItems = detail.items.filter((it) => Number(it.quantity_pending) > 0);
+      setInForm((prev) => ({
+        ...prev,
+        reference_outward_pass_id: outId,
+        vendor_id: detail.pass.vendor_id || prev.vendor_id,
+        receiving_department_id: detail.pass.requesting_department_id || prev.receiving_department_id,
+        contact_details: `${detail.pass.contact_person || ''} ${detail.pass.mobile_number || ''}`.trim() || prev.contact_details,
+        items:
+          pendingItems.length > 0
+            ? pendingItems.map((it) => ({
+                outward_item_id: it.id,
+                asset_id: it.asset_id || '',
+                asset_name: it.asset_name,
+                serial_number: it.serial_number || '',
+                pending_max: Number(it.quantity_pending),
+                quantity_received: Number(it.quantity_pending),
+                quantity_accepted: Number(it.quantity_pending),
+                quantity_rejected: 0,
+                condition_on_return: 'Good',
+                remarks: '',
+              }))
+            : prev.items,
+      }));
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'Failed to load outward gate pass details');
+    }
   }
 
   async function handleCreateOutward(e: React.FormEvent) {
     e.preventDefault();
+    if (submittingOutward) return;
+    setSubmittingOutward(true);
     try {
       const res = await apiRequest<{ pass_number: string }>('/api/gate-passes/outward', {
         method: 'POST',
@@ -257,11 +269,37 @@ export function GatePassesView({ mode }: { mode: 'outward' | 'inward' | 'returns
       await loadAll();
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'Failed to create outward pass');
+    } finally {
+      setSubmittingOutward(false);
     }
   }
 
   async function handleCreateInward(e: React.FormEvent) {
     e.preventDefault();
+    if (submittingInward) return;
+
+    for (const item of inForm.items) {
+      if (item.quantity_received <= 0) {
+        notify('error', `Received quantity must be at least 1 for '${item.asset_name}'.`);
+        return;
+      }
+      if (item.quantity_accepted + item.quantity_rejected > item.quantity_received) {
+        notify(
+          'error',
+          `Accepted (${item.quantity_accepted}) + Rejected (${item.quantity_rejected}) cannot exceed Received (${item.quantity_received}) for '${item.asset_name}'.`
+        );
+        return;
+      }
+      if (item.pending_max > 0 && item.quantity_accepted > item.pending_max) {
+        notify(
+          'error',
+          `Accepted quantity (${item.quantity_accepted}) exceeds pending return balance (${item.pending_max}) for '${item.asset_name}'.`
+        );
+        return;
+      }
+    }
+
+    setSubmittingInward(true);
     try {
       const res = await apiRequest<{ pass_number: string }>('/api/gate-passes/inward', {
         method: 'POST',
@@ -272,6 +310,8 @@ export function GatePassesView({ mode }: { mode: 'outward' | 'inward' | 'returns
       await loadAll();
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'Failed to create inward pass');
+    } finally {
+      setSubmittingInward(false);
     }
   }
 
@@ -836,8 +876,12 @@ export function GatePassesView({ mode }: { mode: 'outward' | 'inward' | 'returns
                 >
                   Cancel
                 </button>
-                <button type="submit" className="px-5 py-2 bg-[#0F2342] text-white font-semibold rounded-lg">
-                  Submit Outward Gate Pass
+                <button
+                  type="submit"
+                  disabled={submittingOutward}
+                  className="px-5 py-2 bg-[#0F2342] text-white font-semibold rounded-lg disabled:opacity-60"
+                >
+                  {submittingOutward ? 'Submitting...' : 'Submit Outward Gate Pass'}
                 </button>
               </div>
             </form>
@@ -962,7 +1006,12 @@ export function GatePassesView({ mode }: { mode: 'outward' | 'inward' | 'returns
               </div>
 
               <div className="border-t border-slate-200 pt-3 space-y-2">
-                <h4 className="font-bold text-[#0F2342]">Received Quantities &amp; Reconciliation</h4>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h4 className="font-bold text-[#0F2342]">Received Quantities &amp; Reconciliation</h4>
+                  <span className="text-[11px] text-slate-500">
+                    Accepted + Rejected cannot exceed Received. Rejected units stay pending on the outward pass.
+                  </span>
+                </div>
                 {inForm.items.map((item, idx) => (
                   <div key={idx} className="grid grid-cols-12 gap-2 items-end bg-slate-50 p-2.5 rounded border border-slate-200">
                     <div className="col-span-4">
@@ -971,9 +1020,11 @@ export function GatePassesView({ mode }: { mode: 'outward' | 'inward' | 'returns
                         required
                         value={item.asset_name}
                         onChange={(e) => {
-                          const next = [...inForm.items];
-                          next[idx].asset_name = e.target.value;
-                          setInForm({ ...inForm, items: next });
+                          const val = e.target.value;
+                          setInForm((prev) => ({
+                            ...prev,
+                            items: prev.items.map((it, i) => (i === idx ? { ...it, asset_name: val } : it)),
+                          }));
                         }}
                         className="w-full px-2 py-1.5 border border-slate-300 rounded bg-white"
                       />
@@ -983,9 +1034,11 @@ export function GatePassesView({ mode }: { mode: 'outward' | 'inward' | 'returns
                       <input
                         value={item.serial_number}
                         onChange={(e) => {
-                          const next = [...inForm.items];
-                          next[idx].serial_number = e.target.value;
-                          setInForm({ ...inForm, items: next });
+                          const val = e.target.value;
+                          setInForm((prev) => ({
+                            ...prev,
+                            items: prev.items.map((it, i) => (i === idx ? { ...it, serial_number: val } : it)),
+                          }));
                         }}
                         className="w-full px-2 py-1.5 border border-slate-300 rounded bg-white"
                       />
@@ -999,11 +1052,26 @@ export function GatePassesView({ mode }: { mode: 'outward' | 'inward' | 'returns
                         min={1}
                         required
                         value={item.quantity_received}
+                        onFocus={(e) => e.target.select()}
+                        onWheel={(e) => e.currentTarget.blur()}
                         onChange={(e) => {
-                          const next = [...inForm.items];
-                          next[idx].quantity_received = Number(e.target.value);
-                          next[idx].quantity_accepted = Number(e.target.value);
-                          setInForm({ ...inForm, items: next });
+                          const received = Math.max(0, Number(e.target.value) || 0);
+                          setInForm((prev) => ({
+                            ...prev,
+                            items: prev.items.map((it, i) => {
+                              if (i !== idx) return it;
+                              const rejected = Math.min(it.quantity_rejected, received);
+                              const rawAccepted = Math.max(0, received - rejected);
+                              const accepted =
+                                it.pending_max > 0 ? Math.min(rawAccepted, it.pending_max) : rawAccepted;
+                              return {
+                                ...it,
+                                quantity_received: received,
+                                quantity_accepted: accepted,
+                                quantity_rejected: Math.min(rejected, Math.max(0, received - accepted)),
+                              };
+                            }),
+                          }));
                         }}
                         className="w-full px-2 py-1.5 border border-slate-300 rounded bg-white"
                       />
@@ -1013,12 +1081,29 @@ export function GatePassesView({ mode }: { mode: 'outward' | 'inward' | 'returns
                       <input
                         type="number"
                         min={0}
+                        max={item.pending_max > 0 ? Math.min(item.quantity_received, item.pending_max) : item.quantity_received}
                         required
                         value={item.quantity_accepted}
+                        onFocus={(e) => e.target.select()}
+                        onWheel={(e) => e.currentTarget.blur()}
                         onChange={(e) => {
-                          const next = [...inForm.items];
-                          next[idx].quantity_accepted = Number(e.target.value);
-                          setInForm({ ...inForm, items: next });
+                          const raw = Math.max(0, Number(e.target.value) || 0);
+                          setInForm((prev) => ({
+                            ...prev,
+                            items: prev.items.map((it, i) => {
+                              if (i !== idx) return it;
+                              const maxAcc =
+                                it.pending_max > 0
+                                  ? Math.min(it.quantity_received, it.pending_max)
+                                  : it.quantity_received;
+                              const accepted = Math.min(raw, maxAcc);
+                              const rejected =
+                                accepted + it.quantity_rejected > it.quantity_received
+                                  ? Math.max(0, it.quantity_received - accepted)
+                                  : it.quantity_rejected;
+                              return { ...it, quantity_accepted: accepted, quantity_rejected: rejected };
+                            }),
+                          }));
                         }}
                         className="w-full px-2 py-1.5 border border-slate-300 rounded bg-white"
                       />
@@ -1028,11 +1113,24 @@ export function GatePassesView({ mode }: { mode: 'outward' | 'inward' | 'returns
                       <input
                         type="number"
                         min={0}
+                        max={item.quantity_received}
                         value={item.quantity_rejected}
+                        onFocus={(e) => e.target.select()}
+                        onWheel={(e) => e.currentTarget.blur()}
                         onChange={(e) => {
-                          const next = [...inForm.items];
-                          next[idx].quantity_rejected = Number(e.target.value);
-                          setInForm({ ...inForm, items: next });
+                          const raw = Math.max(0, Number(e.target.value) || 0);
+                          setInForm((prev) => ({
+                            ...prev,
+                            items: prev.items.map((it, i) => {
+                              if (i !== idx) return it;
+                              const rejected = Math.min(raw, it.quantity_received);
+                              const accepted =
+                                it.quantity_accepted + rejected > it.quantity_received
+                                  ? Math.max(0, it.quantity_received - rejected)
+                                  : it.quantity_accepted;
+                              return { ...it, quantity_accepted: accepted, quantity_rejected: rejected };
+                            }),
+                          }));
                         }}
                         className="w-full px-2 py-1.5 border border-slate-300 rounded bg-white"
                       />
@@ -1049,8 +1147,12 @@ export function GatePassesView({ mode }: { mode: 'outward' | 'inward' | 'returns
                 >
                   Cancel
                 </button>
-                <button type="submit" className="px-5 py-2 bg-[#0D9488] text-white font-semibold rounded-lg">
-                  Confirm Inward &amp; Reconcile
+                <button
+                  type="submit"
+                  disabled={submittingInward}
+                  className="px-5 py-2 bg-[#0D9488] text-white font-semibold rounded-lg disabled:opacity-60"
+                >
+                  {submittingInward ? 'Saving...' : 'Confirm Inward & Reconcile'}
                 </button>
               </div>
             </form>
