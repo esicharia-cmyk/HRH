@@ -4,6 +4,7 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
 
+import { DEFAULT_EMAIL_RULES, DEFAULT_EMAIL_TEMPLATES } from './emailDefaults.ts';
 import { isSupabaseConfigured, isVercelRuntime } from './supabaseAdmin.ts';
 
 export type SqlVal = SQLInputValue;
@@ -495,6 +496,11 @@ export function initSchemaAndSeeds(): void {
       actual_outward_at TEXT,
       security_remarks TEXT,
       return_status TEXT NOT NULL DEFAULT 'Approval Pending',
+      has_returnable INTEGER NOT NULL DEFAULT 1,
+      has_non_returnable INTEGER NOT NULL DEFAULT 0,
+      total_returnable_qty REAL NOT NULL DEFAULT 0,
+      total_non_returnable_qty REAL NOT NULL DEFAULT 0,
+      total_expected_return_qty REAL NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL DEFAULT (datetime('now')),
       updated_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
@@ -511,6 +517,22 @@ export function initSchemaAndSeeds(): void {
       quantity_returned REAL NOT NULL DEFAULT 0,
       condition_before_outward TEXT,
       remarks TEXT,
+      movement_classification TEXT NOT NULL DEFAULT 'returnable',
+      vendor_id TEXT REFERENCES vendors(id),
+      destination_name TEXT,
+      purpose_id TEXT REFERENCES outward_purposes(id),
+      purpose_name TEXT,
+      expected_return_date TEXT,
+      expected_return_quantity REAL NOT NULL DEFAULT 0,
+      expected_return_remarks TEXT,
+      non_returnable_purpose TEXT,
+      non_returnable_reason TEXT,
+      unit TEXT DEFAULT 'Nos',
+      estimated_value REAL DEFAULT 0,
+      book_value REAL DEFAULT 0,
+      actual_dispatched_quantity REAL DEFAULT 0,
+      actual_dispatch_date TEXT,
+      lifecycle_status TEXT DEFAULT 'Pending Approval',
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
 
@@ -534,6 +556,9 @@ export function initSchemaAndSeeds(): void {
       driver_name TEXT,
       remarks TEXT,
       approval_status TEXT NOT NULL DEFAULT 'Verified & Accepted',
+      approved_by TEXT REFERENCES profiles(id),
+      approved_at TEXT,
+      approval_remarks TEXT,
       created_at TEXT NOT NULL DEFAULT (datetime('now')),
       updated_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
@@ -772,16 +797,263 @@ export function initSchemaAndSeeds(): void {
     CREATE INDEX IF NOT EXISTS idx_transfer_items_transfer_id ON asset_transfer_items(transfer_id);
     CREATE INDEX IF NOT EXISTS idx_transfer_items_asset_id ON asset_transfer_items(asset_id);
 
+    CREATE TABLE IF NOT EXISTS smtp_settings (
+      id TEXT PRIMARY KEY,
+      provider TEXT NOT NULL DEFAULT 'smtp',
+      host TEXT NOT NULL DEFAULT '',
+      port INTEGER NOT NULL DEFAULT 587,
+      secure_mode TEXT NOT NULL DEFAULT 'TLS',
+      username TEXT NOT NULL DEFAULT '',
+      encrypted_password TEXT,
+      encryption_iv TEXT,
+      encryption_tag TEXT,
+      from_email TEXT NOT NULL DEFAULT '',
+      from_name TEXT NOT NULL DEFAULT 'HAM-GPMS — Haria L G Rotary Hospital',
+      reply_to_email TEXT,
+      is_active INTEGER NOT NULL DEFAULT 0,
+      last_tested_at TEXT,
+      last_test_status TEXT,
+      last_test_error TEXT,
+      updated_by TEXT REFERENCES profiles(id),
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS email_notification_rules (
+      id TEXT PRIMARY KEY,
+      event_key TEXT UNIQUE NOT NULL,
+      event_name TEXT NOT NULL,
+      event_description TEXT,
+      is_enabled INTEGER NOT NULL DEFAULT 1,
+      recipient_roles TEXT NOT NULL DEFAULT '[]',
+      recipient_emails TEXT DEFAULT '',
+      notify_requester INTEGER NOT NULL DEFAULT 1,
+      notify_department_hod INTEGER NOT NULL DEFAULT 1,
+      notify_biomedical INTEGER NOT NULL DEFAULT 0,
+      notify_it INTEGER NOT NULL DEFAULT 0,
+      notify_admin INTEGER NOT NULL DEFAULT 0,
+      notify_security INTEGER NOT NULL DEFAULT 0,
+      notify_accounts INTEGER NOT NULL DEFAULT 0,
+      notify_vendor INTEGER NOT NULL DEFAULT 0,
+      reminder_days_before INTEGER NOT NULL DEFAULT 2,
+      overdue_escalation_days INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS email_templates (
+      id TEXT PRIMARY KEY,
+      template_key TEXT UNIQUE NOT NULL,
+      event_key TEXT NOT NULL,
+      template_name TEXT NOT NULL,
+      subject_template TEXT NOT NULL,
+      body_html_template TEXT NOT NULL,
+      body_text_template TEXT NOT NULL,
+      is_active INTEGER NOT NULL DEFAULT 1,
+      updated_by TEXT REFERENCES profiles(id),
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS email_queue (
+      id TEXT PRIMARY KEY,
+      dedupe_key TEXT,
+      event_key TEXT NOT NULL,
+      related_module TEXT,
+      related_id TEXT,
+      recipient_emails TEXT NOT NULL DEFAULT '[]',
+      cc_emails TEXT NOT NULL DEFAULT '[]',
+      subject TEXT NOT NULL,
+      body_html TEXT NOT NULL,
+      body_text TEXT NOT NULL,
+      payload TEXT NOT NULL DEFAULT '{}',
+      status TEXT NOT NULL DEFAULT 'Pending',
+      attempt_count INTEGER NOT NULL DEFAULT 0,
+      max_attempts INTEGER NOT NULL DEFAULT 5,
+      next_retry_at TEXT NOT NULL DEFAULT (datetime('now')),
+      last_error TEXT,
+      locked_at TEXT,
+      sent_at TEXT,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE TABLE IF NOT EXISTS email_logs (
+      id TEXT PRIMARY KEY,
+      queue_id TEXT REFERENCES email_queue(id) ON DELETE SET NULL,
+      event_key TEXT NOT NULL,
+      related_module TEXT,
+      related_id TEXT,
+      recipient_emails TEXT NOT NULL DEFAULT '[]',
+      subject TEXT NOT NULL,
+      smtp_host TEXT,
+      smtp_port INTEGER,
+      status TEXT NOT NULL,
+      smtp_message_id TEXT,
+      smtp_response TEXT,
+      accepted_recipients TEXT NOT NULL DEFAULT '[]',
+      rejected_recipients TEXT NOT NULL DEFAULT '[]',
+      error_message TEXT,
+      attempt_number INTEGER NOT NULL DEFAULT 1,
+      triggered_by TEXT REFERENCES profiles(id),
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
     CREATE INDEX IF NOT EXISTS idx_notifications_created_desc ON notifications(created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_notifications_user_created ON notifications(recipient_user_id, created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_notifications_role_created ON notifications(recipient_role, created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_login_history_created_desc ON login_history(created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_master_change_logs_created_desc ON master_change_logs(created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_audit_logs_created_desc ON audit_logs(created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_email_queue_status_retry ON email_queue(status, next_retry_at);
+    CREATE INDEX IF NOT EXISTS idx_email_queue_dedupe ON email_queue(dedupe_key);
+    CREATE INDEX IF NOT EXISTS idx_email_logs_created_desc ON email_logs(created_at DESC);
   `);
 
+  ensureSqliteEnhancementColumns();
   seedRolesAndPermissions();
   seedHospitalMasters();
+  seedReturnableNonReturnableAndEmailDefaults();
+}
+
+function ensureSqliteColumn(table: string, col: string, definition: string): void {
+  const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+  if (!cols.some((c) => c.name === col)) {
+    db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${definition}`);
+  }
+}
+
+function ensureSqliteEnhancementColumns(): void {
+  ensureSqliteColumn('outward_gate_passes', 'has_returnable', 'INTEGER NOT NULL DEFAULT 1');
+  ensureSqliteColumn('outward_gate_passes', 'has_non_returnable', 'INTEGER NOT NULL DEFAULT 0');
+  ensureSqliteColumn('outward_gate_passes', 'total_returnable_qty', 'REAL NOT NULL DEFAULT 0');
+  ensureSqliteColumn('outward_gate_passes', 'total_non_returnable_qty', 'REAL NOT NULL DEFAULT 0');
+  ensureSqliteColumn('outward_gate_passes', 'total_expected_return_qty', 'REAL NOT NULL DEFAULT 0');
+
+  ensureSqliteColumn('outward_gate_pass_items', 'movement_classification', "TEXT NOT NULL DEFAULT 'returnable'");
+  ensureSqliteColumn('outward_gate_pass_items', 'vendor_id', 'TEXT REFERENCES vendors(id)');
+  ensureSqliteColumn('outward_gate_pass_items', 'destination_name', 'TEXT');
+  ensureSqliteColumn('outward_gate_pass_items', 'purpose_id', 'TEXT REFERENCES outward_purposes(id)');
+  ensureSqliteColumn('outward_gate_pass_items', 'purpose_name', 'TEXT');
+  ensureSqliteColumn('outward_gate_pass_items', 'expected_return_date', 'TEXT');
+  ensureSqliteColumn('outward_gate_pass_items', 'expected_return_quantity', 'REAL NOT NULL DEFAULT 0');
+  ensureSqliteColumn('outward_gate_pass_items', 'expected_return_remarks', 'TEXT');
+  ensureSqliteColumn('outward_gate_pass_items', 'non_returnable_purpose', 'TEXT');
+  ensureSqliteColumn('outward_gate_pass_items', 'non_returnable_reason', 'TEXT');
+  ensureSqliteColumn('outward_gate_pass_items', 'unit', "TEXT DEFAULT 'Nos'");
+  ensureSqliteColumn('outward_gate_pass_items', 'estimated_value', 'REAL DEFAULT 0');
+  ensureSqliteColumn('outward_gate_pass_items', 'book_value', 'REAL DEFAULT 0');
+  ensureSqliteColumn('outward_gate_pass_items', 'actual_dispatched_quantity', 'REAL DEFAULT 0');
+  ensureSqliteColumn('outward_gate_pass_items', 'actual_dispatch_date', 'TEXT');
+  ensureSqliteColumn('outward_gate_pass_items', 'lifecycle_status', "TEXT DEFAULT 'Pending Approval'");
+
+  ensureSqliteColumn('inward_gate_passes', 'approved_by', 'TEXT REFERENCES profiles(id)');
+  ensureSqliteColumn('inward_gate_passes', 'approved_at', 'TEXT');
+  ensureSqliteColumn('inward_gate_passes', 'approval_remarks', 'TEXT');
+
+  ensureSqliteColumn('asset_documents', 'related_module', 'TEXT');
+  ensureSqliteColumn('asset_documents', 'related_id', 'TEXT');
+
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_outward_items_classification ON outward_gate_pass_items(movement_classification, outward_pass_id);
+    CREATE INDEX IF NOT EXISTS idx_asset_documents_related ON asset_documents(related_module, related_id);
+  `);
+}
+
+function seedReturnableNonReturnableAndEmailDefaults(): void {
+  const insStatus = db.prepare(
+    'INSERT OR IGNORE INTO asset_statuses (id, code, name, description) VALUES (?, ?, ?, ?)'
+  );
+  for (const [c, n, d] of [
+    ['PND_DISP', 'Pending Disposal Approval', 'Awaiting administrative/management approval for permanent disposal or movement'],
+    ['APP_DISP', 'Approved for Disposal', 'Approved for permanent disposal, sale, donation, or write-off; awaiting gate dispatch'],
+    ['PERM_DISP', 'Permanently Dispatched', 'Physically dispatched outside hospital on a Non-Returnable gate pass'],
+    ['DONATED', 'Donated', 'Permanently donated to an external institution with audit trail preserved'],
+    ['SOLD', 'Sold', 'Permanently sold / auctioned with audit trail preserved'],
+    ['WRITEOFF', 'Written Off', 'Written off from active clinical service with historical record preserved'],
+  ]) {
+    insStatus.run(crypto.randomUUID(), c, n, d);
+  }
+
+  const insPurp = db.prepare(
+    'INSERT OR IGNORE INTO outward_purposes (id, code, name, requires_return, description) VALUES (?, ?, ?, ?, ?)'
+  );
+  for (const [c, n, req, d] of [
+    ['CONSUMABLE', 'Consumable Supply', 0, 'Non-returnable consumable or cartridge supply/replacement'],
+    ['PERM_TRF', 'Permanent Transfer', 0, 'Permanent external inter-hospital or partner transfer'],
+    ['DONATION', 'Donation', 0, 'Charitable donation of hospital equipment or consumables'],
+    ['SALE', 'Sale', 0, 'Sale or buyback of old equipment/scrap'],
+    ['SCRAP', 'Scrap', 0, 'Permanent scrap movement after condemnation'],
+    ['DISPOSAL', 'Disposal', 0, 'Bio-medical or e-waste permanent disposal'],
+    ['WRITEOFF', 'Write-off', 0, 'Asset write-off and permanent removal'],
+    ['REPL_EXCH', 'Replacement Exchange', 0, 'Non-returnable old unit surrendered in vendor exchange'],
+    ['PERM_EXT', 'Permanent External Movement', 0, 'Other permanent non-returnable movement'],
+  ]) {
+    insPurp.run(crypto.randomUUID(), c, n, req, d);
+  }
+
+  db.exec(`
+    UPDATE outward_gate_pass_items
+    SET expected_return_quantity = quantity_outward
+    WHERE COALESCE(movement_classification, 'returnable') = 'returnable' AND COALESCE(expected_return_quantity, 0) = 0;
+
+    UPDATE outward_gate_passes
+    SET total_returnable_qty = COALESCE((
+          SELECT SUM(CASE WHEN COALESCE(oi.movement_classification, 'returnable') = 'returnable' THEN oi.quantity_outward ELSE 0 END)
+          FROM outward_gate_pass_items oi WHERE oi.outward_pass_id = outward_gate_passes.id
+        ), 0),
+        total_expected_return_qty = COALESCE((
+          SELECT SUM(CASE WHEN COALESCE(oi.movement_classification, 'returnable') = 'returnable' THEN oi.quantity_outward ELSE 0 END)
+          FROM outward_gate_pass_items oi WHERE oi.outward_pass_id = outward_gate_passes.id
+        ), 0)
+    WHERE total_returnable_qty = 0 AND total_non_returnable_qty = 0;
+  `);
+
+  const insRule = db.prepare(`
+    INSERT OR IGNORE INTO email_notification_rules (
+      id, event_key, event_name, event_description, is_enabled, recipient_roles, recipient_emails,
+      notify_requester, notify_department_hod, notify_biomedical, notify_it, notify_admin,
+      notify_security, notify_accounts, notify_vendor, reminder_days_before, overdue_escalation_days
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+  for (const r of DEFAULT_EMAIL_RULES) {
+    insRule.run(
+      crypto.randomUUID(),
+      r.event_key,
+      r.event_name,
+      r.event_description,
+      r.is_enabled ? 1 : 0,
+      JSON.stringify(r.recipient_roles),
+      r.recipient_emails,
+      r.notify_requester ? 1 : 0,
+      r.notify_department_hod ? 1 : 0,
+      r.notify_biomedical ? 1 : 0,
+      r.notify_it ? 1 : 0,
+      r.notify_admin ? 1 : 0,
+      r.notify_security ? 1 : 0,
+      r.notify_accounts ? 1 : 0,
+      r.notify_vendor ? 1 : 0,
+      r.reminder_days_before,
+      r.overdue_escalation_days
+    );
+  }
+
+  const insTpl = db.prepare(`
+    INSERT OR IGNORE INTO email_templates (
+      id, template_key, event_key, template_name, subject_template, body_html_template, body_text_template, is_active
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, 1)
+  `);
+  for (const t of DEFAULT_EMAIL_TEMPLATES) {
+    insTpl.run(
+      crypto.randomUUID(),
+      t.template_key,
+      t.event_key,
+      t.template_name,
+      t.subject_template,
+      t.body_html_template,
+      t.body_text_template
+    );
+  }
 }
 
 function seedRolesAndPermissions(): void {

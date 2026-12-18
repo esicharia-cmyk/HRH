@@ -3,6 +3,7 @@ import { initSchemaAndSeeds } from './db.ts';
 import { assetsRouter } from './routes/assets.ts';
 import { aiRouter } from './routes/ai.ts';
 import { authRouter, usersRouter } from './routes/authAndUsers.ts';
+import { emailRouter } from './routes/email.ts';
 import { gatePassesRouter } from './routes/gatePasses.ts';
 import { mastersRouter } from './routes/masters.ts';
 import { opsRouter } from './routes/workflowsAndOps.ts';
@@ -35,6 +36,7 @@ app.use('/api/assets', assetsRouter);
 app.use('/api/gate-passes', gatePassesRouter);
 app.use('/api/ops', opsRouter);
 app.use('/api/ai', aiRouter);
+app.use('/api/email', emailRouter);
 
 // JSON 404 fallback for unmatched API routes
 app.use('/api', (_req, res) => {

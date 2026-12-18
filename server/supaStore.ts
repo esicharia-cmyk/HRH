@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import type { SupabaseClient } from '@supabase/supabase-js';
+import { DEFAULT_EMAIL_RULES, DEFAULT_EMAIL_TEMPLATES } from './emailDefaults.ts';
 
 export function nowIsoIst(): string {
   return new Date().toISOString();
@@ -608,6 +609,12 @@ export async function supaEnsureBaseSeeds(supa: SupabaseClient): Promise<void> {
     { code: 'LOST', name: 'Lost', description: 'Missing / under investigation' },
     { code: 'TRF', name: 'Transferred', description: 'Transferred between departments' },
     { code: 'INACT', name: 'Inactive', description: 'Standby or retired' },
+    { code: 'PND_DISP', name: 'Pending Disposal Approval', description: 'Awaiting administrative/management approval for permanent disposal or movement' },
+    { code: 'APP_DISP', name: 'Approved for Disposal', description: 'Approved for permanent disposal, sale, donation, or write-off; awaiting gate dispatch' },
+    { code: 'PERM_DISP', name: 'Permanently Dispatched', description: 'Physically dispatched outside hospital on a Non-Returnable gate pass' },
+    { code: 'DONATED', name: 'Donated', description: 'Permanently donated to an external institution with audit trail preserved' },
+    { code: 'SOLD', name: 'Sold', description: 'Permanently sold / auctioned with audit trail preserved' },
+    { code: 'WRITEOFF', name: 'Written Off', description: 'Written off from active clinical service with historical record preserved' },
   ]);
 
   await upsertSimple(supa, 'inward_types', [
@@ -632,6 +639,15 @@ export async function supaEnsureBaseSeeds(supa: SupabaseClient): Promise<void> {
     { code: 'DEMO', name: 'Demonstration', requires_return: true, description: 'Return of demonstration unit' },
     { code: 'LOAN', name: 'Temporary Loan', requires_return: true, description: 'Temporary inter-unit loan' },
     { code: 'EXT_TEST', name: 'External Testing', requires_return: true, description: 'Lab or regulatory testing' },
+    { code: 'CONSUMABLE', name: 'Consumable Supply', requires_return: false, description: 'Non-returnable consumable or cartridge supply/replacement' },
+    { code: 'PERM_TRF', name: 'Permanent Transfer', requires_return: false, description: 'Permanent external inter-hospital or partner transfer' },
+    { code: 'DONATION', name: 'Donation', requires_return: false, description: 'Charitable donation of hospital equipment or consumables' },
+    { code: 'SALE', name: 'Sale', requires_return: false, description: 'Sale or buyback of old equipment/scrap' },
+    { code: 'SCRAP', name: 'Scrap', requires_return: false, description: 'Permanent scrap movement after condemnation' },
+    { code: 'DISPOSAL', name: 'Disposal', requires_return: false, description: 'Bio-medical or e-waste permanent disposal' },
+    { code: 'WRITEOFF', name: 'Write-off', requires_return: false, description: 'Asset write-off and permanent removal' },
+    { code: 'REPL_EXCH', name: 'Replacement Exchange', requires_return: false, description: 'Non-returnable old unit surrendered in vendor exchange' },
+    { code: 'PERM_EXT', name: 'Permanent External Movement', requires_return: false, description: 'Other permanent non-returnable movement' },
     { code: 'OTHER', name: 'Other', requires_return: false, description: 'Other authorized outward movement' },
   ]);
 
@@ -767,6 +783,19 @@ export async function supaEnsureBaseSeeds(supa: SupabaseClient): Promise<void> {
         }))
     );
   }
+
+  // 11. Seed Email Notification Rules & Templates (safe if migration 006 is applied)
+  await supa
+    .from('email_notification_rules')
+    .upsert(DEFAULT_EMAIL_RULES, { onConflict: 'event_key', ignoreDuplicates: true })
+    .then(() => null, () => null);
+  await supa
+    .from('email_templates')
+    .upsert(
+      DEFAULT_EMAIL_TEMPLATES.map((t) => ({ ...t, is_active: true })),
+      { onConflict: 'template_key', ignoreDuplicates: true }
+    )
+    .then(() => null, () => null);
 }
 
 export async function supaSeedOperationalHospitalData(

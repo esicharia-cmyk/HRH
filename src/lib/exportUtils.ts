@@ -202,6 +202,8 @@ export async function generateGatePassPDF(params: {
     qty1: number;
     qty2?: number;
     condition?: string | null;
+    classification?: 'returnable' | 'non_returnable' | string | null;
+    expectedReturn?: string | null;
   }>;
 }): Promise<void> {
   const logoDataUrl = await loadHospitalLogoDataUrl();
@@ -260,19 +262,29 @@ export async function generateGatePassPDF(params: {
     startY: y + 10,
     head: [
       params.type === 'OUTWARD'
-        ? ['#', 'Asset / Equipment', 'Serial Number', 'Outward Qty', 'Returned Qty', 'Condition']
+        ? ['#', 'Asset / Equipment', 'Classification', 'Serial No', 'Out Qty', 'Ret Qty', 'Expected Return', 'Condition']
         : ['#', 'Asset / Equipment', 'Serial Number', 'Received Qty', 'Accepted Qty', 'Condition'],
     ],
-    body: params.items.map((it, idx) => [
-      String(idx + 1),
-      it.name,
-      it.serial || '—',
-      String(it.qty1),
-      String(it.qty2 ?? 0),
-      it.condition || 'Good',
-    ]),
+    body: params.items.map((it, idx) =>
+      params.type === 'OUTWARD'
+        ? [
+            String(idx + 1),
+            it.name,
+            it.classification === 'non_returnable' ? 'Non-Returnable' : 'Returnable',
+            it.serial || '—',
+            String(it.qty1),
+            it.classification === 'non_returnable' ? 'N/A' : String(it.qty2 ?? 0),
+            it.classification === 'non_returnable'
+              ? 'Not Applicable'
+              : it.expectedReturn
+                ? formatDateDDMMYYYY(it.expectedReturn)
+                : '—',
+            it.condition || 'Good',
+          ]
+        : [String(idx + 1), it.name, it.serial || '—', String(it.qty1), String(it.qty2 ?? 0), it.condition || 'Good']
+    ),
     headStyles: { fillColor: [13, 148, 136], textColor: 255 },
-    styles: { fontSize: 9, cellPadding: 6 },
+    styles: { fontSize: 8.5, cellPadding: 5 },
   });
 
   const finalY = (doc as unknown as { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY || y + 100;

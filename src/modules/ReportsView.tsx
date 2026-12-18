@@ -31,11 +31,25 @@ const REPORT_CATALOG: Array<{ key: string; title: string; group: string }> = [
   { key: 'vendor-performance', title: '24. Vendor Performance Report', group: 'Governance' },
   { key: 'asset-utilization', title: '25. Asset Utilization Report', group: 'Asset Reports' },
   { key: 'master-modification-history', title: '26. Master Modification History Report', group: 'Governance' },
+  // 12 Dedicated Non-Returnable Reports
+  { key: 'non-ret-register', title: '27. Non-Returnable Gate Pass Register', group: 'Non-Returnable Reports' },
+  { key: 'non-ret-item-history', title: '28. Non-Returnable Item-Wise Movement History', group: 'Non-Returnable Reports' },
+  { key: 'non-ret-department', title: '29. Non-Returnable Department-Wise Summary', group: 'Non-Returnable Reports' },
+  { key: 'non-ret-vendor', title: '30. Non-Returnable Vendor / Destination Summary', group: 'Non-Returnable Reports' },
+  { key: 'non-ret-purpose', title: '31. Non-Returnable Purpose-Wise Breakdown', group: 'Non-Returnable Reports' },
+  { key: 'non-ret-disposal-writeoff', title: '32. Asset Disposal & Write-Off Report', group: 'Non-Returnable Reports' },
+  { key: 'non-ret-donation-sale', title: '33. Donation & Sale Outward Report', group: 'Non-Returnable Reports' },
+  { key: 'non-ret-approval-audit', title: '34. Non-Returnable Approval Audit Report', group: 'Non-Returnable Reports' },
+  { key: 'non-ret-security-dispatch', title: '35. Non-Returnable Security Gate Dispatch Report', group: 'Non-Returnable Reports' },
+  { key: 'non-ret-valuation', title: '36. Non-Returnable Financial Value Report', group: 'Non-Returnable Reports' },
+  { key: 'non-ret-mixed-passes', title: '37. Mixed Outward Gate Pass Exception Report', group: 'Non-Returnable Reports' },
+  { key: 'non-ret-pending-dispatch', title: '38. Pending Dispatch Non-Returnable Report', group: 'Non-Returnable Reports' },
 ];
 
 export function ReportsView() {
   const { masters, notify } = useAuth();
   const [selectedKey, setSelectedKey] = useState(REPORT_CATALOG[0].key);
+  const [groupFilter, setGroupFilter] = useState<'all' | 'standard' | 'non_returnable'>('all');
   const [rows, setRows] = useState<Array<Record<string, unknown>>>([]);
   const [loading, setLoading] = useState(false);
 
@@ -71,6 +85,16 @@ export function ReportsView() {
     runReport();
   }, [selectedKey, fromDate, toDate, departmentId, vendorId, categoryId]);
 
+  const visibleCatalog = useMemo(() => {
+    if (groupFilter === 'non_returnable') {
+      return REPORT_CATALOG.filter((r) => r.group === 'Non-Returnable Reports');
+    }
+    if (groupFilter === 'standard') {
+      return REPORT_CATALOG.filter((r) => r.group !== 'Non-Returnable Reports');
+    }
+    return REPORT_CATALOG;
+  }, [groupFilter]);
+
   const filteredRows = useMemo(() => {
     if (!search.trim()) return rows;
     const q = search.toLowerCase();
@@ -100,9 +124,9 @@ export function ReportsView() {
     <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-4 no-print">
         <div>
-          <h2 className="text-xl font-bold text-[#0F2342]">Enterprise Reports Center (26 Reports)</h2>
+          <h2 className="text-xl font-bold text-[#0F2342]">Enterprise Reports Center (38 Reports)</h2>
           <p className="text-xs text-slate-500">
-            Live Supabase/SQL queries with Excel (.xlsx), PDF, CSV export, and audit-logged downloads.
+            Includes 26 Returnable &amp; Hospital Asset Reports plus 12 dedicated Non-Returnable Reports with Excel, PDF, and CSV export.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -149,10 +173,32 @@ export function ReportsView() {
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-        <div className="lg:col-span-3 bg-white border border-slate-200 rounded-lg p-2 max-h-[680px] overflow-y-auto no-print">
-          <p className="px-3 py-2 text-[11px] font-bold text-slate-400">ALL HOSPITAL REPORTS</p>
+        <div className="lg:col-span-3 bg-white border border-slate-200 rounded-lg p-2 max-h-[680px] overflow-y-auto no-print space-y-2">
+          <div className="grid grid-cols-3 gap-1 p-1 bg-slate-100 rounded-md text-[11px] font-semibold">
+            <button
+              onClick={() => setGroupFilter('all')}
+              className={`py-1 rounded ${groupFilter === 'all' ? 'bg-white text-[#0F2342] shadow-sm' : 'text-slate-600'}`}
+            >
+              All (38)
+            </button>
+            <button
+              onClick={() => setGroupFilter('standard')}
+              className={`py-1 rounded ${groupFilter === 'standard' ? 'bg-white text-[#0F2342] shadow-sm' : 'text-slate-600'}`}
+            >
+              Standard (26)
+            </button>
+            <button
+              onClick={() => setGroupFilter('non_returnable')}
+              className={`py-1 rounded ${
+                groupFilter === 'non_returnable' ? 'bg-white text-amber-700 shadow-sm' : 'text-slate-600'
+              }`}
+            >
+              Non-Ret (12)
+            </button>
+          </div>
+
           <div className="space-y-0.5">
-            {REPORT_CATALOG.map((r) => (
+            {visibleCatalog.map((r) => (
               <button
                 key={r.key}
                 onClick={() => setSelectedKey(r.key)}
@@ -160,7 +206,10 @@ export function ReportsView() {
                   selectedKey === r.key ? 'bg-[#0F2342] text-white font-semibold' : 'text-slate-600 hover:bg-slate-100'
                 }`}
               >
-                {r.title}
+                <div>{r.title}</div>
+                <div className={`text-[10px] ${selectedKey === r.key ? 'text-slate-300' : 'text-slate-400'}`}>
+                  {r.group}
+                </div>
               </button>
             ))}
           </div>
@@ -169,7 +218,10 @@ export function ReportsView() {
         <div className="lg:col-span-9 bg-white border border-slate-200 rounded-lg">
           <div className="p-4 border-b border-slate-200 space-y-3">
             <div className="flex items-center justify-between">
-              <h3 className="text-sm font-bold text-[#0F2342]">{currentMeta.title}</h3>
+              <div>
+                <h3 className="text-sm font-bold text-[#0F2342]">{currentMeta.title}</h3>
+                <p className="text-[11px] text-slate-400">{currentMeta.group}</p>
+              </div>
               <span className="text-xs text-slate-500 tabular-nums">{filteredRows.length} row(s)</span>
             </div>
 

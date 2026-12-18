@@ -4,6 +4,7 @@ import {
   ArrowLeftRight,
   ArrowUpRight,
   Bell,
+  BookOpen,
   Building2,
   CheckSquare,
   ClipboardCheck,
@@ -16,6 +17,7 @@ import {
   LogOut,
   Menu,
   Package,
+  PackageX,
   RotateCcw,
   Search,
   Settings,
@@ -27,6 +29,7 @@ import {
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { AuthScreen, ChangePasswordModal } from './components/AuthScreen';
 import { DashboardView } from './modules/DashboardView';
+import { NonReturnableDashboardView } from './modules/NonReturnableDashboardView';
 import { AssetRegistryView } from './modules/AssetRegistryView';
 import { MasterManagementView } from './modules/MasterManagementView';
 import { GatePassesView } from './modules/GatePassesView';
@@ -36,6 +39,7 @@ import { UserManagementView } from './modules/UserManagementView';
 import { ReportsView } from './modules/ReportsView';
 import { AuditTrailView, NotificationsView, SystemSettingsView } from './modules/AuditNotificationsSettingsView';
 import { LiveTranslateView } from './modules/LiveTranslateView';
+import { UserManualView } from './modules/UserManualView';
 import { formatDateDDMMYYYY, todayISTInputDate } from './lib/format';
 
 const HOSPITAL_LOGO = '/assets/aistudio/images__1__8fb03729.jfif';
@@ -49,7 +53,8 @@ function WorkspaceShell() {
 
   const navItems = useMemo(
     () => [
-      { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard, perm: ['dashboard', 'view'] },
+      { id: 'dashboard', label: 'Returnable Items Dashboard', icon: LayoutDashboard, perm: ['dashboard', 'view'] },
+      { id: 'non_returnable', label: 'Non-Returnable Items Dashboard', icon: PackageX, perm: ['dashboard', 'view'] },
       { id: 'assets', label: 'Asset Management', icon: Package, perm: ['assets', 'view'] },
       { id: 'inward', label: 'Inward Gate Pass', icon: ArrowDownLeft, perm: ['inward', 'view'] },
       { id: 'outward', label: 'Outward Gate Pass', icon: ArrowUpRight, perm: ['outward', 'view'] },
@@ -148,6 +153,33 @@ function WorkspaceShell() {
           })}
         </nav>
 
+        <div className="px-2.5 py-2 border-t border-white/10">
+          <button
+            type="button"
+            onClick={() => {
+              setActiveTab('user_manual');
+              setSidebarOpen(false);
+            }}
+            className={`w-full flex items-center justify-between px-3 py-2 text-xs font-medium rounded-lg transition-colors whitespace-nowrap ${
+              activeTab === 'user_manual'
+                ? 'bg-[#0D9488] text-white font-semibold'
+                : 'sidebar-manual-blink font-semibold'
+            }`}
+          >
+            <span className="flex items-center gap-2.5 truncate">
+              <BookOpen className="w-4 h-4 shrink-0" />
+              <span className="truncate">End-User Manual</span>
+            </span>
+            <span
+              className={`text-[10px] font-semibold tracking-wide shrink-0 ${
+                activeTab === 'user_manual' ? 'text-white/90' : 'text-[#5EEAD4] sidebar-manual-blink-inner'
+              }`}
+            >
+              EN · हिं
+            </span>
+          </button>
+        </div>
+
         <div className="p-3 border-t border-white/10 text-[11px] text-slate-400">
           <div className="font-medium text-slate-200 truncate">{user.employee_name}</div>
           <div className="truncate">{user.role_name}</div>
@@ -236,6 +268,7 @@ function WorkspaceShell() {
         {/* Active Module Viewport */}
         <main className="flex-1 p-4 lg:p-6 overflow-x-hidden">
           {activeTab === 'dashboard' && <DashboardView onNavigate={setActiveTab} />}
+          {activeTab === 'non_returnable' && <NonReturnableDashboardView onNavigate={setActiveTab} />}
           {activeTab === 'assets' && <AssetRegistryView />}
           {activeTab === 'inward' && <GatePassesView mode="inward" />}
           {activeTab === 'outward' && <GatePassesView mode="outward" />}
@@ -252,6 +285,7 @@ function WorkspaceShell() {
           {activeTab === 'live_translate' && <LiveTranslateView />}
           {activeTab === 'notifications' && <NotificationsView />}
           {activeTab === 'settings' && <SystemSettingsView />}
+          {activeTab === 'user_manual' && <UserManualView onNavigate={setActiveTab} />}
         </main>
       </div>
 

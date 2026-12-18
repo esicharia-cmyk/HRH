@@ -1,8 +1,8 @@
 @import "tailwindcss";
 
 @theme {
-  --font-display: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
-  --font-sans: "Public Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-display: "Plus Jakarta Sans", "Noto Sans Devanagari", -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-sans: "Public Sans", "Noto Sans Devanagari", -apple-system, BlinkMacSystemFont, sans-serif;
   --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, monospace;
 }
 
@@ -20,6 +20,47 @@
 
   .tabular-nums {
     font-variant-numeric: tabular-nums;
+  }
+}
+
+@keyframes sidebarManualBlink {
+  0%, 100% {
+    background-color: rgba(13, 148, 136, 0.28);
+    border-color: rgba(94, 234, 212, 0.7);
+    color: #ffffff;
+    box-shadow: 0 0 0 1px rgba(94, 234, 212, 0.25);
+  }
+  50% {
+    background-color: rgba(255, 255, 255, 0.06);
+    border-color: rgba(255, 255, 255, 0.14);
+    color: #99f6e4;
+    box-shadow: none;
+  }
+}
+
+@keyframes sidebarManualTextBlink {
+  0%, 100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.45;
+  }
+}
+
+.sidebar-manual-blink {
+  border-width: 1px;
+  border-style: solid;
+  animation: sidebarManualBlink 1.5s ease-in-out infinite;
+}
+
+.sidebar-manual-blink-inner {
+  animation: sidebarManualTextBlink 1.5s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sidebar-manual-blink,
+  .sidebar-manual-blink-inner {
+    animation: none;
   }
 }
 
