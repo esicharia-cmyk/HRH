@@ -21,9 +21,11 @@ import {
 } from '../db.ts';
 import {
   indexBy,
+  invalidateSupaLookupCache,
+  postgrestQuote,
+  supaCachedSelect,
   supaEnsureBaseSeeds,
   supaSeedOperationalHospitalData,
-  supaSelectAll,
   supaWriteAuditLog,
 } from '../supaStore.ts';
 import {
@@ -323,10 +325,15 @@ authRouter.post('/login', async (req, res) => {
 
   const supa = getSupabaseAdmin();
   if (supa) {
-    const { data: profiles } = await supa
+    const qLower = postgrestQuote(idLower);
+    const qTrim = postgrestQuote(idTrim);
+    const { data: candidates } = await supa
       .from('profiles')
-      .select('id, username, email, employee_id, account_status, account_expiry_date');
-    const row = (profiles || []).find(
+      .select('id, username, email, employee_id, account_status, account_expiry_date')
+      .or(`username.eq.${qLower},email.eq.${qLower},employee_id.eq.${qTrim},employee_id.ilike.${qTrim}`)
+      .limit(10);
+
+    const row = (candidates || []).find(
       (p) =>
         String(p.username).toLowerCase() === idLower ||
         String(p.email).toLowerCase() === idLower ||
@@ -373,24 +380,24 @@ authRouter.post('/login', async (req, res) => {
       }
     }
 
-    await supa
-      .from('profiles')
-      .update({ last_login_at: nowIsoIst(), updated_at: nowIsoIst() })
-      .eq('id', row.id);
-
-    await supa
-      .from('login_history')
-      .insert({
-        id: crypto.randomUUID(),
-        user_id: row.id,
-        username: String(row.username),
-        status: 'Success',
-        ip_address: req.ip ?? null,
-        user_agent: req.headers['user-agent'] ?? null,
-      })
-      .then(() => null, () => null);
-
-    const user = await loadUserWithPermissions(String(row.id));
+    const [user] = await Promise.all([
+      loadUserWithPermissions(String(row.id)),
+      supa
+        .from('profiles')
+        .update({ last_login_at: nowIsoIst(), updated_at: nowIsoIst() })
+        .eq('id', row.id),
+      supa
+        .from('login_history')
+        .insert({
+          id: crypto.randomUUID(),
+          user_id: row.id,
+          username: String(row.username),
+          status: 'Success',
+          ip_address: req.ip ?? null,
+          user_agent: req.headers['user-agent'] ?? null,
+        })
+        .then(() => null, () => null),
+    ]);
     if (!user) {
       res.status(403).json({ error: 'User role or permissions unavailable.' });
       return;
@@ -573,12 +580,18 @@ usersRouter.use(requireAuth);
 usersRouter.get('/', requirePermission('users', 'view'), async (_req, res) => {
   const supa = getSupabaseAdmin();
   if (supa) {
-    const [profiles, roles, depts, desigs] = await Promise.all([
-      supaSelectAll<Record<string, unknown>>(supa, 'profiles', 'created_at', false),
-      supaSelectAll<Record<string, unknown>>(supa, 'roles'),
-      supaSelectAll<Record<string, unknown>>(supa, 'departments'),
-      supaSelectAll<Record<string, unknown>>(supa, 'designations'),
+    const [{ data: profilesRows }, roles, depts, desigs] = await Promise.all([
+      supa
+        .from('profiles')
+        .select(
+          'id, employee_id, employee_name, username, email, mobile_number, department_id, designation_id, role_id, account_status, password_change_required, account_expiry_date, last_login_at, created_at, created_by'
+        )
+        .order('created_at', { ascending: false }),
+      supaCachedSelect<Record<string, unknown>>(supa, 'roles', 'id, code, name', 60_000),
+      supaCachedSelect<Record<string, unknown>>(supa, 'departments', 'id, name', 30_000),
+      supaCachedSelect<Record<string, unknown>>(supa, 'designations', 'id, name', 30_000),
     ]);
+    const profiles = (profilesRows || []) as Array<Record<string, unknown>>;
     const roleMap = indexBy(roles);
     const deptMap = indexBy(depts);
     const desigMap = indexBy(desigs);
@@ -651,15 +664,19 @@ usersRouter.post('/', requirePermission('users', 'create'), async (req: Authenti
 
   const supa = getSupabaseAdmin();
   if (supa) {
-    const existingProfiles = await supaSelectAll<{ username: string; email: string; employee_id: string }>(
-      supa,
-      'profiles'
-    );
-    const dup = existingProfiles.find(
+    const qUser = postgrestQuote(d.username.toLowerCase());
+    const qEmail = postgrestQuote(d.email.toLowerCase());
+    const qEmp = postgrestQuote(d.employee_id.trim());
+    const { data: dupRows } = await supa
+      .from('profiles')
+      .select('id, username, email, employee_id')
+      .or(`username.eq.${qUser},email.eq.${qEmail},employee_id.ilike.${qEmp}`)
+      .limit(5);
+    const dup = (dupRows || []).find(
       (p) =>
-        p.username.toLowerCase() === d.username.toLowerCase() ||
-        p.email.toLowerCase() === d.email.toLowerCase() ||
-        p.employee_id.toLowerCase() === d.employee_id.toLowerCase()
+        String(p.username).toLowerCase() === d.username.toLowerCase() ||
+        String(p.email).toLowerCase() === d.email.toLowerCase() ||
+        String(p.employee_id).toLowerCase() === d.employee_id.toLowerCase()
     );
     if (dup) {
       res.status(409).json({ error: 'Username, Email, or Employee ID already exists.' });
@@ -733,6 +750,8 @@ usersRouter.post('/', requirePermission('users', 'create'), async (req: Authenti
       ipAddress: req.ip,
     });
 
+    invalidateSupaLookupCache('profiles');
+    invalidateSupaLookupCache('employees');
     res.status(201).json({ id: userId, message: 'User account created successfully.' });
     return;
   }
@@ -849,6 +868,7 @@ usersRouter.patch('/:id', requirePermission('users', 'edit'), async (req: Authen
     }
 
     invalidateUserAuthCache(id);
+    invalidateSupaLookupCache('profiles');
     await supaWriteAuditLog(supa, {
       userId: req.user!.id,
       username: req.user!.username,
@@ -998,7 +1018,7 @@ usersRouter.get('/login-history', requirePermission('users', 'view'), async (_re
   if (supa) {
     const [{ data: histRows }, profiles] = await Promise.all([
       supa.from('login_history').select('*').order('created_at', { ascending: false }).limit(200),
-      supaSelectAll<Record<string, unknown>>(supa, 'profiles'),
+      supaCachedSelect<Record<string, unknown>>(supa, 'profiles', 'id, employee_name', 30_000),
     ]);
     const profMap = indexBy(profiles);
     const history = (histRows || []).map((lh) => ({
@@ -1024,15 +1044,17 @@ usersRouter.get('/roles', requirePermission('users', 'view'), async (_req, res) 
   const supa = getSupabaseAdmin();
   if (supa) {
     let [roles, permissions, rpRows] = await Promise.all([
-      supaSelectAll<Record<string, unknown>>(supa, 'roles', 'name', true),
-      supaSelectAll<Record<string, unknown>>(supa, 'permissions', 'module', true),
+      supaCachedSelect<Record<string, unknown>>(supa, 'roles', 'id, code, name, description, is_system, is_active', 60_000, 'name', true),
+      supaCachedSelect<Record<string, unknown>>(supa, 'permissions', 'id, module, action, description', 300_000, 'module', true),
       supa.from('role_permissions').select('role_id, permission_id').eq('granted', true),
     ]);
     if (roles.length === 0 || permissions.length === 0) {
       await supaEnsureBaseSeeds(supa);
+      invalidateSupaLookupCache('roles');
+      invalidateSupaLookupCache('permissions');
       [roles, permissions, rpRows] = await Promise.all([
-        supaSelectAll<Record<string, unknown>>(supa, 'roles', 'name', true),
-        supaSelectAll<Record<string, unknown>>(supa, 'permissions', 'module', true),
+        supaCachedSelect<Record<string, unknown>>(supa, 'roles', 'id, code, name, description, is_system, is_active', 60_000, 'name', true),
+        supaCachedSelect<Record<string, unknown>>(supa, 'permissions', 'id, module, action, description', 300_000, 'module', true),
         supa.from('role_permissions').select('role_id, permission_id').eq('granted', true),
       ]);
       invalidateRbacCache();
@@ -1093,6 +1115,7 @@ usersRouter.post('/roles', requirePermission('users', 'configure'), async (req: 
     }
 
     invalidateRbacCache();
+    invalidateSupaLookupCache('roles');
     await supaWriteAuditLog(supa, {
       userId: req.user!.id,
       username: req.user!.username,

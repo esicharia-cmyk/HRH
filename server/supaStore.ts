@@ -26,6 +26,85 @@ export async function supaSelectAll<T = Record<string, unknown>>(
   return (data || []) as T[];
 }
 
+interface SupaCacheEntry<T> {
+  value: T;
+  expiresAt: number;
+}
+
+const lookupCache = new Map<string, SupaCacheEntry<unknown[]>>();
+const lookupInflight = new Map<string, Promise<unknown[]>>();
+
+export async function supaCachedSelect<T = Record<string, unknown>>(
+  supa: SupabaseClient,
+  table: string,
+  selectCols = '*',
+  ttlMs = 30_000,
+  orderCol?: string,
+  ascending = true
+): Promise<T[]> {
+  const key = `${table}|${selectCols}|${orderCol ?? ''}|${ascending}`;
+  const now = Date.now();
+  const hit = lookupCache.get(key);
+  if (hit && hit.expiresAt > now) {
+    return hit.value as T[];
+  }
+
+  const pending = lookupInflight.get(key);
+  if (pending) {
+    return (await pending) as T[];
+  }
+
+  const loader = (async () => {
+    try {
+      let q = supa.from(table).select(selectCols);
+      if (orderCol) q = q.order(orderCol, { ascending });
+      const { data, error } = await q;
+      if (error) throw new Error(`${table}: ${error.message}`);
+      const rows = (data || []) as unknown[];
+      lookupCache.set(key, { value: rows, expiresAt: Date.now() + ttlMs });
+      return rows;
+    } finally {
+      lookupInflight.delete(key);
+    }
+  })();
+
+  lookupInflight.set(key, loader);
+  return (await loader) as T[];
+}
+
+export function invalidateSupaLookupCache(table?: string): void {
+  if (!table) {
+    lookupCache.clear();
+    return;
+  }
+  const prefix = `${table}|`;
+  for (const key of lookupCache.keys()) {
+    if (key.startsWith(prefix)) lookupCache.delete(key);
+  }
+}
+
+let dashboardSummaryCache: SupaCacheEntry<unknown> | null = null;
+
+export function getCachedDashboardSummary<T>(): T | null {
+  if (dashboardSummaryCache && dashboardSummaryCache.expiresAt > Date.now()) {
+    return dashboardSummaryCache.value as T;
+  }
+  return null;
+}
+
+export function setCachedDashboardSummary<T>(value: T, ttlMs = 15_000): void {
+  dashboardSummaryCache = { value, expiresAt: Date.now() + ttlMs };
+}
+
+export function invalidateDashboardCache(): void {
+  dashboardSummaryCache = null;
+}
+
+export function postgrestQuote(raw: string): string {
+  const cleaned = raw.replace(/[\\"]/g, '').trim();
+  return `"${cleaned}"`;
+}
+
 export function indexBy<T extends Record<string, unknown>>(rows: T[], key = 'id'): Map<string, T> {
   const m = new Map<string, T>();
   for (const r of rows) {
@@ -119,16 +198,28 @@ export async function supaCreateNotification(
     .then(() => null, () => null);
 }
 
+let financialYearCache: SupaCacheEntry<string> | null = null;
+
+export function invalidateFinancialYearCache(): void {
+  financialYearCache = null;
+}
+
 export async function supaGenerateDocumentNumber(
   supa: SupabaseClient,
   moduleKey: 'OUTWARD' | 'INWARD' | 'TRANSFER' | 'REPAIR'
 ): Promise<string> {
-  const { data: fyRow } = await supa
-    .from('system_settings')
-    .select('setting_value')
-    .eq('setting_key', 'financial_year')
-    .maybeSingle();
-  const fy = (fyRow?.setting_value as string) || '2026-27';
+  let fy: string;
+  if (financialYearCache && financialYearCache.expiresAt > Date.now()) {
+    fy = financialYearCache.value;
+  } else {
+    const { data: fyRow } = await supa
+      .from('system_settings')
+      .select('setting_value')
+      .eq('setting_key', 'financial_year')
+      .maybeSingle();
+    fy = (fyRow?.setting_value as string) || '2026-27';
+    financialYearCache = { value: fy, expiresAt: Date.now() + 30_000 };
+  }
 
   const { data: rpcNum, error: rpcErr } = await supa.rpc('generate_document_number', {
     p_module: moduleKey,

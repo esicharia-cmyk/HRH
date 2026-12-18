@@ -3,15 +3,22 @@ import { Router } from 'express';
 import { z } from 'zod';
 import { type AuthenticatedRequest, requireAuth, requirePermission } from '../auth.ts';
 import { db, nowIsoIst, type SqlVal, toSqlVal, writeAuditLog, writeMasterChangeLog } from '../db.ts';
-import { supaWriteAuditLog, supaWriteMasterChangeLog } from '../supaStore.ts';
+import {
+  invalidateDashboardCache,
+  invalidateSupaLookupCache,
+  supaWriteAuditLog,
+  supaWriteMasterChangeLog,
+} from '../supaStore.ts';
 import { getSupabaseAdmin } from '../supabaseAdmin.ts';
 
 export const mastersRouter = Router();
 mastersRouter.use(requireAuth);
 
 let activeBundleCache: { value: Record<string, unknown[]>; expiresAt: number } | null = null;
-function invalidateMastersBundleCache(): void {
+function invalidateMastersBundleCache(table?: string): void {
   activeBundleCache = null;
+  invalidateSupaLookupCache(table);
+  invalidateDashboardCache();
 }
 
 interface MasterConfig {
@@ -388,24 +395,26 @@ mastersRouter.post('/:masterKey', requirePermission('masters', 'create'), async 
       return;
     }
 
-    await supaWriteMasterChangeLog(supa, {
-      masterTable: cfg.table,
-      recordId: id,
-      action: 'CREATED',
-      changedBy: req.user!.id,
-      changedByUsername: req.user!.username,
-      newValue: created,
-    });
-    await supaWriteAuditLog(supa, {
-      userId: req.user!.id,
-      username: req.user!.username,
-      action: 'MASTER_CREATED',
-      module: cfg.label,
-      recordId: id,
-      newValue: created,
-      ipAddress: req.ip,
-    });
-    invalidateMastersBundleCache();
+    await Promise.all([
+      supaWriteMasterChangeLog(supa, {
+        masterTable: cfg.table,
+        recordId: id,
+        action: 'CREATED',
+        changedBy: req.user!.id,
+        changedByUsername: req.user!.username,
+        newValue: created,
+      }),
+      supaWriteAuditLog(supa, {
+        userId: req.user!.id,
+        username: req.user!.username,
+        action: 'MASTER_CREATED',
+        module: cfg.label,
+        recordId: id,
+        newValue: created,
+        ipAddress: req.ip,
+      }),
+    ]);
+    invalidateMastersBundleCache(cfg.table);
     res.status(201).json({ item: created });
     return;
   }
@@ -479,26 +488,28 @@ mastersRouter.put('/:masterKey/:id', requirePermission('masters', 'edit'), async
       return;
     }
 
-    await supaWriteMasterChangeLog(supa, {
-      masterTable: cfg.table,
-      recordId: id,
-      action: 'UPDATED',
-      changedBy: req.user!.id,
-      changedByUsername: req.user!.username,
-      previousValue: previous,
-      newValue: updated,
-    });
-    await supaWriteAuditLog(supa, {
-      userId: req.user!.id,
-      username: req.user!.username,
-      action: 'MASTER_UPDATED',
-      module: cfg.label,
-      recordId: id,
-      previousValue: previous,
-      newValue: updated,
-      ipAddress: req.ip,
-    });
-    invalidateMastersBundleCache();
+    await Promise.all([
+      supaWriteMasterChangeLog(supa, {
+        masterTable: cfg.table,
+        recordId: id,
+        action: 'UPDATED',
+        changedBy: req.user!.id,
+        changedByUsername: req.user!.username,
+        previousValue: previous,
+        newValue: updated,
+      }),
+      supaWriteAuditLog(supa, {
+        userId: req.user!.id,
+        username: req.user!.username,
+        action: 'MASTER_UPDATED',
+        module: cfg.label,
+        recordId: id,
+        previousValue: previous,
+        newValue: updated,
+        ipAddress: req.ip,
+      }),
+    ]);
+    invalidateMastersBundleCache(cfg.table);
     res.json({ item: updated });
     return;
   }
@@ -590,26 +601,28 @@ mastersRouter.patch('/:masterKey/:id/status', requirePermission('masters', 'edit
       return;
     }
 
-    await supaWriteMasterChangeLog(supa, {
-      masterTable: cfg.table,
-      recordId: id,
-      action: actionLabel,
-      changedBy: req.user!.id,
-      changedByUsername: req.user!.username,
-      previousValue: previous,
-      newValue: updated,
-    });
-    await supaWriteAuditLog(supa, {
-      userId: req.user!.id,
-      username: req.user!.username,
-      action: `MASTER_${actionLabel}`,
-      module: cfg.label,
-      recordId: id,
-      previousValue: previous,
-      newValue: updated,
-      ipAddress: req.ip,
-    });
-    invalidateMastersBundleCache();
+    await Promise.all([
+      supaWriteMasterChangeLog(supa, {
+        masterTable: cfg.table,
+        recordId: id,
+        action: actionLabel,
+        changedBy: req.user!.id,
+        changedByUsername: req.user!.username,
+        previousValue: previous,
+        newValue: updated,
+      }),
+      supaWriteAuditLog(supa, {
+        userId: req.user!.id,
+        username: req.user!.username,
+        action: `MASTER_${actionLabel}`,
+        module: cfg.label,
+        recordId: id,
+        previousValue: previous,
+        newValue: updated,
+        ipAddress: req.ip,
+      }),
+    ]);
+    invalidateMastersBundleCache(cfg.table);
     res.json({ item: updated });
     return;
   }
@@ -687,7 +700,7 @@ mastersRouter.post('/:masterKey/import', requirePermission('masters', 'create'),
       changedByUsername: req.user!.username,
       newValue: { inserted, skipped: errors.length },
     });
-    invalidateMastersBundleCache();
+    invalidateMastersBundleCache(cfg.table);
     res.json({ inserted, errors });
     return;
   }

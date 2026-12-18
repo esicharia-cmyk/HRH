@@ -1,6 +1,7 @@
 import express, { type NextFunction, type Request, type Response } from 'express';
 import { initSchemaAndSeeds } from './db.ts';
 import { assetsRouter } from './routes/assets.ts';
+import { aiRouter } from './routes/ai.ts';
 import { authRouter, usersRouter } from './routes/authAndUsers.ts';
 import { gatePassesRouter } from './routes/gatePasses.ts';
 import { mastersRouter } from './routes/masters.ts';
@@ -33,6 +34,7 @@ app.use('/api/masters', mastersRouter);
 app.use('/api/assets', assetsRouter);
 app.use('/api/gate-passes', gatePassesRouter);
 app.use('/api/ops', opsRouter);
+app.use('/api/ai', aiRouter);
 
 // JSON 404 fallback for unmatched API routes
 app.use('/api', (_req, res) => {

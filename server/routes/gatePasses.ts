@@ -13,9 +13,10 @@ import {
 } from '../db.ts';
 import {
   indexBy,
+  invalidateDashboardCache,
+  supaCachedSelect,
   supaCreateNotification,
   supaGenerateDocumentNumber,
-  supaSelectAll,
   supaWriteAuditLog,
 } from '../supaStore.ts';
 import { getSupabaseAdmin } from '../supabaseAdmin.ts';
@@ -38,14 +39,16 @@ function computeDaysOutstanding(outwardDate: string, expectedReturnDate: string 
 gatePassesRouter.get('/outward', requirePermission('outward', 'view'), async (_req, res) => {
   const supa = getSupabaseAdmin();
   if (supa) {
-    const [passes, items, depts, profiles, vendors, purposes] = await Promise.all([
-      supaSelectAll<Record<string, unknown>>(supa, 'outward_gate_passes', 'created_at', false),
-      supaSelectAll<Record<string, unknown>>(supa, 'outward_gate_pass_items'),
-      supaSelectAll<Record<string, unknown>>(supa, 'departments'),
-      supaSelectAll<Record<string, unknown>>(supa, 'profiles'),
-      supaSelectAll<Record<string, unknown>>(supa, 'vendors'),
-      supaSelectAll<Record<string, unknown>>(supa, 'outward_purposes'),
+    const [{ data: passesRows }, { data: itemsRows }, depts, profiles, vendors, purposes] = await Promise.all([
+      supa.from('outward_gate_passes').select('*').order('created_at', { ascending: false }),
+      supa.from('outward_gate_pass_items').select('outward_pass_id, quantity_outward, quantity_returned'),
+      supaCachedSelect<Record<string, unknown>>(supa, 'departments', 'id, name', 30_000),
+      supaCachedSelect<Record<string, unknown>>(supa, 'profiles', 'id, employee_name', 30_000),
+      supaCachedSelect<Record<string, unknown>>(supa, 'vendors', 'id, name', 30_000),
+      supaCachedSelect<Record<string, unknown>>(supa, 'outward_purposes', 'id, name', 60_000),
     ]);
+    const passes = (passesRows || []) as Array<Record<string, unknown>>;
+    const items = (itemsRows || []) as Array<Record<string, unknown>>;
 
     const dM = indexBy(depts);
     const pM = indexBy(profiles);
@@ -167,13 +170,13 @@ gatePassesRouter.get('/outward/:id', requirePermission('outward', 'view'), async
       return;
     }
 
-    const [depts, profiles, vendors, purposes, cats, itemsRes, appsRes, inPassesRes, inTypes, inItems] =
+    const [depts, profiles, vendors, purposes, cats, itemsRes, appsRes, inPassesRes, inTypes] =
       await Promise.all([
-        supaSelectAll<Record<string, unknown>>(supa, 'departments'),
-        supaSelectAll<Record<string, unknown>>(supa, 'profiles'),
-        supaSelectAll<Record<string, unknown>>(supa, 'vendors'),
-        supaSelectAll<Record<string, unknown>>(supa, 'outward_purposes'),
-        supaSelectAll<Record<string, unknown>>(supa, 'asset_categories'),
+        supaCachedSelect<Record<string, unknown>>(supa, 'departments', 'id, name', 30_000),
+        supaCachedSelect<Record<string, unknown>>(supa, 'profiles', 'id, employee_name', 30_000),
+        supaCachedSelect<Record<string, unknown>>(supa, 'vendors', 'id, name', 30_000),
+        supaCachedSelect<Record<string, unknown>>(supa, 'outward_purposes', 'id, name', 60_000),
+        supaCachedSelect<Record<string, unknown>>(supa, 'asset_categories', 'id, name', 30_000),
         supa.from('outward_gate_pass_items').select('*').eq('outward_pass_id', id),
         supa
           .from('approval_transactions')
@@ -186,9 +189,18 @@ gatePassesRouter.get('/outward/:id', requirePermission('outward', 'view'), async
           .select('*')
           .eq('reference_outward_pass_id', id)
           .order('inward_date', { ascending: false }),
-        supaSelectAll<Record<string, unknown>>(supa, 'inward_types'),
-        supaSelectAll<Record<string, unknown>>(supa, 'inward_gate_pass_items'),
+        supaCachedSelect<Record<string, unknown>>(supa, 'inward_types', 'id, name', 60_000),
       ]);
+
+    const linkedInwardIds = (inPassesRes.data || []).map((igp) => String(igp.id));
+    const inItemsRes =
+      linkedInwardIds.length > 0
+        ? await supa
+            .from('inward_gate_pass_items')
+            .select('inward_pass_id, quantity_accepted')
+            .in('inward_pass_id', linkedInwardIds)
+        : { data: [] as Array<Record<string, unknown>> };
+    const inItems = (inItemsRes.data || []) as Array<Record<string, unknown>>;
 
     const dM = indexBy(depts);
     const pM = indexBy(profiles);
@@ -395,9 +407,9 @@ gatePassesRouter.post('/outward', requirePermission('outward', 'create'), async 
     }
 
     const [workflows, steps, roles] = await Promise.all([
-      supaSelectAll<Record<string, unknown>>(supa, 'approval_workflows'),
-      supaSelectAll<Record<string, unknown>>(supa, 'approval_steps', 'sequence_number', true),
-      supaSelectAll<Record<string, unknown>>(supa, 'roles'),
+      supaCachedSelect<Record<string, unknown>>(supa, 'approval_workflows', '*', 30_000),
+      supaCachedSelect<Record<string, unknown>>(supa, 'approval_steps', '*', 30_000, 'sequence_number', true),
+      supaCachedSelect<Record<string, unknown>>(supa, 'roles', 'id, name', 60_000),
     ]);
     const roleM = indexBy(roles);
     const itemCategoryIds = new Set(d.items.map((it) => it.asset_category_id).filter(Boolean) as string[]);
@@ -434,36 +446,37 @@ gatePassesRouter.post('/outward', requirePermission('outward', 'create'), async 
             { sequence_number: 4, role_name: 'Security Supervisor' },
           ];
 
-    await supa.from('approval_transactions').insert(
-      approvalSteps.map((st) => ({
-        id: crypto.randomUUID(),
-        module: 'outward_gate_passes',
-        record_id: passId,
-        step_sequence: st.sequence_number,
-        approver_role_name: st.role_name,
-        decision: 'Pending',
-      }))
-    );
+    await Promise.all([
+      supa.from('approval_transactions').insert(
+        approvalSteps.map((st) => ({
+          id: crypto.randomUUID(),
+          module: 'outward_gate_passes',
+          record_id: passId,
+          step_sequence: st.sequence_number,
+          approver_role_name: st.role_name,
+          decision: 'Pending',
+        }))
+      ),
+      supaCreateNotification(supa, {
+        recipientRole: approvalSteps[0]?.role_name || 'Department HOD',
+        type: 'Approval Alert',
+        title: `New Outward Request: ${passNumber}`,
+        message: `${req.user!.employee_name} requested outward movement for ${d.items.length} line item(s) to ${d.destination_name}.`,
+        module: 'approvals',
+        recordId: passId,
+      }),
+      supaWriteAuditLog(supa, {
+        userId: req.user!.id,
+        username: req.user!.username,
+        action: 'OUTWARD_PASS_CREATED',
+        module: 'Outward Gate Pass',
+        recordId: passId,
+        newValue: { pass_number: passNumber, destination: d.destination_name, item_count: d.items.length },
+        ipAddress: req.ip,
+      }),
+    ]);
 
-    await supaCreateNotification(supa, {
-      recipientRole: approvalSteps[0]?.role_name || 'Department HOD',
-      type: 'Approval Alert',
-      title: `New Outward Request: ${passNumber}`,
-      message: `${req.user!.employee_name} requested outward movement for ${d.items.length} line item(s) to ${d.destination_name}.`,
-      module: 'approvals',
-      recordId: passId,
-    });
-
-    await supaWriteAuditLog(supa, {
-      userId: req.user!.id,
-      username: req.user!.username,
-      action: 'OUTWARD_PASS_CREATED',
-      module: 'Outward Gate Pass',
-      recordId: passId,
-      newValue: { pass_number: passNumber, destination: d.destination_name, item_count: d.items.length },
-      ipAddress: req.ip,
-    });
-
+    invalidateDashboardCache();
     res.status(201).json({ id: passId, pass_number: passNumber, request_number: requestNumber });
     return;
   }
@@ -654,37 +667,46 @@ gatePassesRouter.post(
         return;
       }
 
-      const { data: outStatus } = await supa.from('asset_statuses').select('id').eq('code', 'OUT').maybeSingle();
+      const assetStatuses = await supaCachedSelect<{ id: string; code: string }>(
+        supa,
+        'asset_statuses',
+        'id, code',
+        60_000
+      );
+      const outStatus = assetStatuses.find((s) => s.code === 'OUT');
       if (outStatus) {
         const { data: items } = await supa
           .from('outward_gate_pass_items')
           .select('asset_id')
           .eq('outward_pass_id', id)
           .not('asset_id', 'is', null);
-        for (const it of items || []) {
-          await supa.from('assets').update({ status_id: outStatus.id, updated_at: now }).eq('id', it.asset_id);
+        const assetIds = Array.from(new Set((items || []).map((it) => String(it.asset_id)).filter(Boolean)));
+        if (assetIds.length > 0) {
+          await supa.from('assets').update({ status_id: outStatus.id, updated_at: now }).in('id', assetIds);
         }
       }
 
-      await supaCreateNotification(supa, {
-        recipientUserId: String(pass.requested_by),
-        type: 'Physical Outward',
-        title: `Gate Dispatched: ${pass.pass_number}`,
-        message: `Verified at Security Gate by ${req.user!.employee_name} (Vehicle: ${parsed.data.vehicle_number}).`,
-        module: 'outward',
-        recordId: id,
-      });
+      await Promise.all([
+        supaCreateNotification(supa, {
+          recipientUserId: String(pass.requested_by),
+          type: 'Physical Outward',
+          title: `Gate Dispatched: ${pass.pass_number}`,
+          message: `Verified at Security Gate by ${req.user!.employee_name} (Vehicle: ${parsed.data.vehicle_number}).`,
+          module: 'outward',
+          recordId: id,
+        }),
+        supaWriteAuditLog(supa, {
+          userId: req.user!.id,
+          username: req.user!.username,
+          action: 'SECURITY_GATE_OUTWARD_VERIFIED',
+          module: 'Security Gate',
+          recordId: id,
+          newValue: parsed.data,
+          ipAddress: req.ip,
+        }),
+      ]);
 
-      await supaWriteAuditLog(supa, {
-        userId: req.user!.id,
-        username: req.user!.username,
-        action: 'SECURITY_GATE_OUTWARD_VERIFIED',
-        module: 'Security Gate',
-        recordId: id,
-        newValue: parsed.data,
-        ipAddress: req.ip,
-      });
-
+      invalidateDashboardCache();
       res.json({ message: `Outward pass ${pass.pass_number} physically verified and dispatched.` });
       return;
     }
@@ -780,23 +802,33 @@ gatePassesRouter.post(
 gatePassesRouter.get('/inward', requirePermission('inward', 'view'), async (_req, res) => {
   const supa = getSupabaseAdmin();
   if (supa) {
-    const [passes, items, inTypes, vendors, depts, locs, profiles, outPasses] = await Promise.all([
-      supaSelectAll<Record<string, unknown>>(supa, 'inward_gate_passes', 'created_at', false),
-      supaSelectAll<Record<string, unknown>>(supa, 'inward_gate_pass_items'),
-      supaSelectAll<Record<string, unknown>>(supa, 'inward_types'),
-      supaSelectAll<Record<string, unknown>>(supa, 'vendors'),
-      supaSelectAll<Record<string, unknown>>(supa, 'departments'),
-      supaSelectAll<Record<string, unknown>>(supa, 'locations'),
-      supaSelectAll<Record<string, unknown>>(supa, 'profiles'),
-      supaSelectAll<Record<string, unknown>>(supa, 'outward_gate_passes'),
+    const [{ data: passesRows }, { data: itemsRows }, inTypes, vendors, depts, locs, profiles] = await Promise.all([
+      supa.from('inward_gate_passes').select('*').order('created_at', { ascending: false }),
+      supa
+        .from('inward_gate_pass_items')
+        .select('inward_pass_id, quantity_received, quantity_accepted, quantity_rejected'),
+      supaCachedSelect<Record<string, unknown>>(supa, 'inward_types', 'id, name', 60_000),
+      supaCachedSelect<Record<string, unknown>>(supa, 'vendors', 'id, name', 30_000),
+      supaCachedSelect<Record<string, unknown>>(supa, 'departments', 'id, name', 30_000),
+      supaCachedSelect<Record<string, unknown>>(supa, 'locations', 'id, name', 30_000),
+      supaCachedSelect<Record<string, unknown>>(supa, 'profiles', 'id, employee_name', 30_000),
     ]);
+    const passes = (passesRows || []) as Array<Record<string, unknown>>;
+    const items = (itemsRows || []) as Array<Record<string, unknown>>;
+    const refOutIds = Array.from(
+      new Set(passes.map((igp) => igp.reference_outward_pass_id).filter(Boolean).map(String))
+    );
+    const outPassesRes =
+      refOutIds.length > 0
+        ? await supa.from('outward_gate_passes').select('id, pass_number').in('id', refOutIds)
+        : { data: [] as Array<Record<string, unknown>> };
 
     const itM = indexBy(inTypes);
     const vM = indexBy(vendors);
     const dM = indexBy(depts);
     const lM = indexBy(locs);
     const pM = indexBy(profiles);
-    const outM = indexBy(outPasses);
+    const outM = indexBy((outPassesRes.data || []) as Array<Record<string, unknown>>);
 
     const enriched = passes.map((igp) => {
       const pItems = items.filter((ii) => String(ii.inward_pass_id) === String(igp.id));
@@ -862,14 +894,16 @@ gatePassesRouter.get('/inward/:id', requirePermission('inward', 'view'), async (
       return;
     }
 
-    const [itemsRes, inTypes, vendors, depts, locs, profiles, outPasses] = await Promise.all([
+    const [itemsRes, inTypes, vendors, depts, locs, profiles, outPassRes] = await Promise.all([
       supa.from('inward_gate_pass_items').select('*').eq('inward_pass_id', req.params.id),
-      supaSelectAll<Record<string, unknown>>(supa, 'inward_types'),
-      supaSelectAll<Record<string, unknown>>(supa, 'vendors'),
-      supaSelectAll<Record<string, unknown>>(supa, 'departments'),
-      supaSelectAll<Record<string, unknown>>(supa, 'locations'),
-      supaSelectAll<Record<string, unknown>>(supa, 'profiles'),
-      supaSelectAll<Record<string, unknown>>(supa, 'outward_gate_passes'),
+      supaCachedSelect<Record<string, unknown>>(supa, 'inward_types', 'id, name', 60_000),
+      supaCachedSelect<Record<string, unknown>>(supa, 'vendors', 'id, name', 30_000),
+      supaCachedSelect<Record<string, unknown>>(supa, 'departments', 'id, name', 30_000),
+      supaCachedSelect<Record<string, unknown>>(supa, 'locations', 'id, name', 30_000),
+      supaCachedSelect<Record<string, unknown>>(supa, 'profiles', 'id, employee_name', 30_000),
+      igp.reference_outward_pass_id
+        ? supa.from('outward_gate_passes').select('id, pass_number').eq('id', igp.reference_outward_pass_id).maybeSingle()
+        : Promise.resolve({ data: null }),
     ]);
 
     const itM = indexBy(inTypes);
@@ -877,7 +911,6 @@ gatePassesRouter.get('/inward/:id', requirePermission('inward', 'view'), async (
     const dM = indexBy(depts);
     const lM = indexBy(locs);
     const pM = indexBy(profiles);
-    const outM = indexBy(outPasses);
 
     const pass = {
       ...igp,
@@ -889,9 +922,7 @@ gatePassesRouter.get('/inward/:id', requirePermission('inward', 'view'), async (
       security_verified_by_name: igp.security_verified_by
         ? pM.get(String(igp.security_verified_by))?.employee_name ?? null
         : null,
-      reference_outward_pass_number: igp.reference_outward_pass_id
-        ? outM.get(String(igp.reference_outward_pass_id))?.pass_number ?? null
-        : null,
+      reference_outward_pass_number: outPassRes.data?.pass_number ?? null,
     };
 
     res.json({ pass, items: itemsRes.data || [] });
@@ -1010,16 +1041,26 @@ gatePassesRouter.post('/inward', requirePermission('inward', 'create'), async (r
         refOut = data as RefOut;
       }
 
-      // Pre-validate outward line balances before inserting
+      // Pre-validate outward line balances in one batched query before inserting
+      const outwardItemIds = Array.from(
+        new Set(d.items.map((it) => it.outward_item_id).filter(Boolean).map(String))
+      );
+      const outItemMap = new Map<string, Record<string, unknown>>();
+      if (outwardItemIds.length > 0) {
+        const { data: fetchedOutItems } = await supa
+          .from('outward_gate_pass_items')
+          .select('id, outward_pass_id, asset_id, asset_name, quantity_outward, quantity_returned')
+          .in('id', outwardItemIds);
+        for (const oi of fetchedOutItems || []) {
+          outItemMap.set(String(oi.id), oi as Record<string, unknown>);
+        }
+      }
+
       const resolvedItems: Array<typeof d.items[number] & { resolvedAssetId: string | null }> = [];
       for (const item of d.items) {
         let resolvedAssetId = item.asset_id || null;
         if (item.outward_item_id) {
-          const { data: outItem } = await supa
-            .from('outward_gate_pass_items')
-            .select('id, outward_pass_id, asset_id, asset_name, quantity_outward, quantity_returned')
-            .eq('id', item.outward_item_id)
-            .maybeSingle();
+          const outItem = outItemMap.get(String(item.outward_item_id));
           if (!outItem) {
             res.status(400).json({ error: `Referenced outward line item not found for '${item.asset_name}'.` });
             return;
@@ -1115,50 +1156,67 @@ gatePassesRouter.post('/inward', requirePermission('inward', 'create'), async (r
           await supa.from('asset_return_items').insert(returnItems);
         }
 
-        const { data: outItems } = await supa
-          .from('outward_gate_pass_items')
-          .select('asset_id, quantity_outward, quantity_returned')
-          .eq('outward_pass_id', d.reference_outward_pass_id);
+        const [outItemsRes, assetStatuses, repStatuses] = await Promise.all([
+          supa
+            .from('outward_gate_pass_items')
+            .select('asset_id, quantity_outward, quantity_returned')
+            .eq('outward_pass_id', d.reference_outward_pass_id),
+          supaCachedSelect<{ id: string; code: string }>(supa, 'asset_statuses', 'id, code', 60_000),
+          supaCachedSelect<{ id: string; code: string }>(supa, 'repair_statuses', 'id, code', 60_000),
+        ]);
+        const outItems = outItemsRes.data || [];
 
-        const totalOutward = (outItems || []).reduce((s, r) => s + Number(r.quantity_outward || 0), 0);
-        const totalReturned = (outItems || []).reduce((s, r) => s + Number(r.quantity_returned || 0), 0);
+        const totalOutward = outItems.reduce((s, r) => s + Number(r.quantity_outward || 0), 0);
+        const totalReturned = outItems.reduce((s, r) => s + Number(r.quantity_returned || 0), 0);
         const pending = totalOutward - totalReturned;
 
+        const postReturnTasks: Promise<unknown>[] = [
+          supaCreateNotification(supa, {
+            recipientUserId: refOut.requested_by,
+            type: pending <= 0 ? 'Inward Receipt' : 'Partial Return Alert',
+            title: `${pending <= 0 ? 'Full Return Reconciled' : 'Partial Return Logged'}: ${refOut.pass_number}`,
+            message: `Inward ${passNumber} accepted. Returned: ${totalReturned}/${totalOutward}. Pending: ${pending}.`,
+            module: 'returns',
+            recordId: d.reference_outward_pass_id,
+          }),
+        ];
+
         if (pending <= 0) {
-          const { data: activeStatus } = await supa.from('asset_statuses').select('id').eq('code', 'ACT').maybeSingle();
+          const activeStatus = assetStatuses.find((s) => s.code === 'ACT');
           if (activeStatus) {
-            for (const oi of outItems || []) {
-              if (oi.asset_id) {
-                await supa.from('assets').update({ status_id: activeStatus.id, updated_at: nowIsoIst() }).eq('id', oi.asset_id);
-              }
+            const assetIdsToActivate = Array.from(
+              new Set(outItems.map((oi) => oi.asset_id).filter(Boolean).map(String))
+            );
+            if (assetIdsToActivate.length > 0) {
+              postReturnTasks.push(
+                Promise.resolve(
+                  supa
+                    .from('assets')
+                    .update({ status_id: activeStatus.id, updated_at: nowIsoIst() })
+                    .in('id', assetIdsToActivate)
+                )
+              );
             }
           }
-          const { data: compStatus } = await supa
-            .from('repair_statuses')
-            .select('id')
-            .eq('code', 'COMPLETED')
-            .maybeSingle();
+          const compStatus = repStatuses.find((s) => s.code === 'COMPLETED');
           if (compStatus) {
-            await supa
-              .from('repair_requests')
-              .update({
-                inward_pass_id: inwardId,
-                repair_status_id: compStatus.id,
-                completed_at: nowIsoIst(),
-                updated_at: nowIsoIst(),
-              })
-              .eq('outward_pass_id', d.reference_outward_pass_id);
+            postReturnTasks.push(
+              Promise.resolve(
+                supa
+                  .from('repair_requests')
+                  .update({
+                    inward_pass_id: inwardId,
+                    repair_status_id: compStatus.id,
+                    completed_at: nowIsoIst(),
+                    updated_at: nowIsoIst(),
+                  })
+                  .eq('outward_pass_id', d.reference_outward_pass_id)
+              )
+            );
           }
         }
 
-        await supaCreateNotification(supa, {
-          recipientUserId: refOut.requested_by,
-          type: pending <= 0 ? 'Inward Receipt' : 'Partial Return Alert',
-          title: `${pending <= 0 ? 'Full Return Reconciled' : 'Partial Return Logged'}: ${refOut.pass_number}`,
-          message: `Inward ${passNumber} accepted. Returned: ${totalReturned}/${totalOutward}. Pending: ${pending}.`,
-          module: 'returns',
-          recordId: d.reference_outward_pass_id,
-        });
+        await Promise.all(postReturnTasks);
       }
 
       await supaWriteAuditLog(supa, {
@@ -1175,6 +1233,7 @@ gatePassesRouter.post('/inward', requirePermission('inward', 'create'), async (r
         ipAddress: req.ip,
       });
 
+      invalidateDashboardCache();
       res.status(201).json({ id: inwardId, pass_number: passNumber });
       return;
     } catch (err) {
@@ -1412,13 +1471,22 @@ gatePassesRouter.post('/inward', requirePermission('inward', 'create'), async (r
 gatePassesRouter.get('/returns/tracker', requirePermission('returns', 'view'), async (_req, res) => {
   const supa = getSupabaseAdmin();
   if (supa) {
-    const [passes, items, depts, vendors, profiles] = await Promise.all([
-      supaSelectAll<Record<string, unknown>>(supa, 'outward_gate_passes', 'outward_date', false),
-      supaSelectAll<Record<string, unknown>>(supa, 'outward_gate_pass_items'),
-      supaSelectAll<Record<string, unknown>>(supa, 'departments'),
-      supaSelectAll<Record<string, unknown>>(supa, 'vendors'),
-      supaSelectAll<Record<string, unknown>>(supa, 'profiles'),
+    const [{ data: passesRows }, { data: itemsRows }, depts, vendors, profiles] = await Promise.all([
+      supa
+        .from('outward_gate_passes')
+        .select(
+          'id, pass_number, outward_date, expected_return_date, approval_status, return_status, requesting_department_id, vendor_id, destination_name, requested_by'
+        )
+        .order('outward_date', { ascending: false }),
+      supa
+        .from('outward_gate_pass_items')
+        .select('outward_pass_id, asset_name, quantity_outward, quantity_returned'),
+      supaCachedSelect<Record<string, unknown>>(supa, 'departments', 'id, name', 30_000),
+      supaCachedSelect<Record<string, unknown>>(supa, 'vendors', 'id, name', 30_000),
+      supaCachedSelect<Record<string, unknown>>(supa, 'profiles', 'id, employee_name', 30_000),
     ]);
+    const passes = (passesRows || []) as Array<Record<string, unknown>>;
+    const items = (itemsRows || []) as Array<Record<string, unknown>>;
 
     const dM = indexBy(depts);
     const vM = indexBy(vendors);

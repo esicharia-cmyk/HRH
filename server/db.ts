@@ -722,6 +722,62 @@ export function initSchemaAndSeeds(): void {
       updated_by TEXT REFERENCES profiles(id),
       updated_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
+
+    CREATE INDEX IF NOT EXISTS idx_profiles_lower_username ON profiles(lower(username));
+    CREATE INDEX IF NOT EXISTS idx_profiles_lower_email ON profiles(lower(email));
+    CREATE INDEX IF NOT EXISTS idx_profiles_lower_emp_id ON profiles(lower(employee_id));
+    CREATE INDEX IF NOT EXISTS idx_profiles_role_id ON profiles(role_id);
+    CREATE INDEX IF NOT EXISTS idx_role_permissions_role_granted ON role_permissions(role_id, granted);
+
+    CREATE INDEX IF NOT EXISTS idx_assets_created_at_desc ON assets(created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_assets_dept ON assets(current_department_id);
+    CREATE INDEX IF NOT EXISTS idx_assets_cat ON assets(category_id);
+    CREATE INDEX IF NOT EXISTS idx_assets_status ON assets(status_id);
+    CREATE INDEX IF NOT EXISTS idx_assets_vendor_id ON assets(vendor_id);
+    CREATE INDEX IF NOT EXISTS idx_assets_type_id ON assets(asset_type_id);
+    CREATE INDEX IF NOT EXISTS idx_assets_lower_code ON assets(lower(asset_code));
+    CREATE INDEX IF NOT EXISTS idx_assets_lower_serial ON assets(lower(serial_number));
+
+    CREATE INDEX IF NOT EXISTS idx_asset_custody_asset_created ON asset_custody(asset_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_asset_custody_is_current ON asset_custody(is_current);
+    CREATE INDEX IF NOT EXISTS idx_asset_documents_asset_created ON asset_documents(asset_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_software_licenses_asset_id ON software_licenses(asset_id);
+
+    CREATE INDEX IF NOT EXISTS idx_outward_created_desc ON outward_gate_passes(created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_outward_date_desc ON outward_gate_passes(outward_date DESC);
+    CREATE INDEX IF NOT EXISTS idx_outward_dept ON outward_gate_passes(requesting_department_id);
+    CREATE INDEX IF NOT EXISTS idx_outward_status ON outward_gate_passes(approval_status, return_status);
+    CREATE INDEX IF NOT EXISTS idx_outward_vendor_id ON outward_gate_passes(vendor_id);
+    CREATE INDEX IF NOT EXISTS idx_outward_items_pass_id ON outward_gate_pass_items(outward_pass_id);
+    CREATE INDEX IF NOT EXISTS idx_outward_items_asset_id ON outward_gate_pass_items(asset_id);
+
+    CREATE INDEX IF NOT EXISTS idx_inward_created_desc ON inward_gate_passes(created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_inward_date_desc ON inward_gate_passes(inward_date DESC);
+    CREATE INDEX IF NOT EXISTS idx_inward_ref ON inward_gate_passes(reference_outward_pass_id);
+    CREATE INDEX IF NOT EXISTS idx_inward_dept_id ON inward_gate_passes(receiving_department_id);
+    CREATE INDEX IF NOT EXISTS idx_inward_items_pass_id ON inward_gate_pass_items(inward_pass_id);
+    CREATE INDEX IF NOT EXISTS idx_inward_items_asset_id ON inward_gate_pass_items(asset_id);
+
+    CREATE INDEX IF NOT EXISTS idx_approval_workflows_type_active ON approval_workflows(movement_type, is_active);
+    CREATE INDEX IF NOT EXISTS idx_approval_steps_wf_seq ON approval_steps(workflow_id, sequence_number);
+    CREATE INDEX IF NOT EXISTS idx_approval_txns_mod_rec_seq ON approval_transactions(module, record_id, step_sequence);
+    CREATE INDEX IF NOT EXISTS idx_approval_txns_decision_decided ON approval_transactions(decision, decided_at DESC);
+
+    CREATE INDEX IF NOT EXISTS idx_repair_requests_created_desc ON repair_requests(created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_repair_requests_asset_id ON repair_requests(asset_id);
+    CREATE INDEX IF NOT EXISTS idx_repair_history_req_created ON repair_history(repair_request_id, created_at DESC);
+
+    CREATE INDEX IF NOT EXISTS idx_transfers_created_desc ON asset_transfers(created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_transfers_date_desc ON asset_transfers(transfer_date DESC);
+    CREATE INDEX IF NOT EXISTS idx_transfer_items_transfer_id ON asset_transfer_items(transfer_id);
+    CREATE INDEX IF NOT EXISTS idx_transfer_items_asset_id ON asset_transfer_items(asset_id);
+
+    CREATE INDEX IF NOT EXISTS idx_notifications_created_desc ON notifications(created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_notifications_user_created ON notifications(recipient_user_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_notifications_role_created ON notifications(recipient_role, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_login_history_created_desc ON login_history(created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_master_change_logs_created_desc ON master_change_logs(created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_audit_logs_created_desc ON audit_logs(created_at DESC);
   `);
 
   seedRolesAndPermissions();

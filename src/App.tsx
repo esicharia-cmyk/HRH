@@ -11,6 +11,7 @@ import {
   FileBarChart2,
   History,
   KeyRound,
+  Languages,
   LayoutDashboard,
   LogOut,
   Menu,
@@ -34,6 +35,7 @@ import { RepairsView, TransfersView } from './modules/RepairsAndTransfersView';
 import { UserManagementView } from './modules/UserManagementView';
 import { ReportsView } from './modules/ReportsView';
 import { AuditTrailView, NotificationsView, SystemSettingsView } from './modules/AuditNotificationsSettingsView';
+import { LiveTranslateView } from './modules/LiveTranslateView';
 import { formatDateDDMMYYYY, todayISTInputDate } from './lib/format';
 
 const HOSPITAL_LOGO = '/assets/aistudio/images__1__8fb03729.jfif';
@@ -61,6 +63,7 @@ function WorkspaceShell() {
       { id: 'users', label: 'User Management', icon: Users, perm: ['users', 'view'] },
       { id: 'reports', label: 'Reports', icon: FileBarChart2, perm: ['reports', 'view'] },
       { id: 'audit_trail', label: 'Audit Trail', icon: History, perm: ['audit_trail', 'view'] },
+      { id: 'live_translate', label: 'Live Translation', icon: Languages, perm: null },
       { id: 'notifications', label: 'Notifications', icon: Bell, perm: null },
       { id: 'settings', label: 'System Settings', icon: Settings, perm: ['settings', 'view'] },
     ],
@@ -246,6 +249,7 @@ function WorkspaceShell() {
           {activeTab === 'users' && <UserManagementView />}
           {activeTab === 'reports' && <ReportsView />}
           {activeTab === 'audit_trail' && <AuditTrailView />}
+          {activeTab === 'live_translate' && <LiveTranslateView />}
           {activeTab === 'notifications' && <NotificationsView />}
           {activeTab === 'settings' && <SystemSettingsView />}
         </main>
